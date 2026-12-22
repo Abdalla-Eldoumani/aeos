@@ -20,6 +20,8 @@ INCLUDE_DIR = include
 
 # Compiler flags
 CFLAGS  = -Wall -Wextra -Werror -nostdlib -ffreestanding -fno-builtin
+# C23, the default from GCC 15, reserves bool; types.h defines its own.
+CFLAGS += -std=gnu17
 CFLAGS += -mcpu=cortex-a57 -march=armv8-a
 # Forbid FP/SIMD codegen. CPACR_EL1 is not configured to allow Q-register access
 # at EL1, so any vectorized integer code (e.g. paired uint64_t increments) traps.
