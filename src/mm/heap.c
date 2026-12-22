@@ -329,6 +329,11 @@ void heap_dump_state(void)
     kprintf("\n=== Heap State ===\n");
     kprintf("Heap: %p - %p\n", heap.heap_start, heap.heap_end);
 
+    if (!heap.initialized) {
+        kprintf("Not initialized\n");
+        return;
+    }
+
     heap_get_stats(&stats);
     kprintf("Total: %u KB\n", (uint32_t)(stats.total_size / 1024));
     kprintf("Used: %u KB (%u%%)\n",
