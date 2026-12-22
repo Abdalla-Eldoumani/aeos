@@ -8,7 +8,7 @@ AEOS is a bare-metal AArch64 kernel that runs in QEMU's `virt` machine. It boots
 
 ### Scope
 
-AEOS is **deliberately small**. It is meant to be readable end-to-end in a few sittings, not to be a Unix clone. It now carries the foundations you would expect from a "real" OS, each in a bounded form chosen to stay readable:
+AEOS is small on purpose, so you can read all of it in a few sittings. It is not a Unix clone. What it has:
 
 - **MMU on.** `src/mm/vmm.c` builds an identity map (RAM as a Normal-WB cacheable 1 GB block, the low MMIO window as a Device-nGnRnE block) plus a TTBR1 high-half alias of RAM, and enables the MMU and caches. The kernel runs identity-mapped, so virtual equals physical for kernel addresses.
 - **An EL0/EL1 privilege boundary.** A static ELF64 loaded from a file runs at EL0 and reaches the kernel only through `svc #0` traps decoded by the EL1 vector table. A privileged instruction from EL0 faults to EL1. The loaded program is mapped with per-segment W^X (executable segments are read-only at EL0).
@@ -16,36 +16,32 @@ AEOS is **deliberately small**. It is meant to be readable end-to-end in a few s
 - **Networking.** A minimal in-kernel stack (Ethernet, ARP, IPv4, ICMP echo) over a poll-driven virtio-net driver answers ARP for its own address and the `ping` command gets an ICMP echo reply from the QEMU slirp gateway.
 - **A wall clock.** A PL031 RTC driver reads the host wall-clock seconds and drives the taskbar clock and the boot log. `run-ramfb` runs QEMU with `-rtc base=localtime`, so the taskbar shows local time (the host timezone, with DST), not UTC.
 
-The remaining gaps are deliberate, and AEOS stays honest about them:
+What it does not have:
 
 - **No kernel W^X.** The kernel's code, rodata, data, heap, and stack share one RWX 1 GB block. Per-segment W^X exists only for loaded EL0 code, not the kernel image.
 - **No cross-core preemptive scheduling.** Cores come online and park in `wfe`; the round-robin scheduler runs on the primary. Interactive kill of a running EL0 program from a second prompt needs the preemption work that is the next milestone.
 - **No TCP, UDP, DHCP, or DNS.** The stack is ARP plus ICMP echo only, slirp-only, with no socket layer.
 - **Host-trusting persistence.** The filesystem and shell history persist through ARM semihosting, which trusts the host.
 
-If you want a production OS, AEOS is not it. If you want a small, hackable system you can read top-to-bottom and modify in an afternoon, it is.
+AEOS is not for production use. It is a system you can read from top to bottom and change in an afternoon.
 
-## What's interesting
+## Where to start reading
 
-A few parts of AEOS are worth a reader's attention, either because of how they
-work under the constraints above or because they are not what you would expect
-from a kernel this small.
+A few parts work differently from what you might expect in a kernel this small.
 
 - **A compositing window manager with no floating point.** The desktop runs
   overlapping windows with slide-and-fade open animations, a fade-out close, and
   toast notifications composited on top, all at 30 FPS. Because the kernel is
   built with `-mgeneral-regs-only` (CPACR_EL1 never enables Q-register access at
   EL1, so any float or SIMD code traps), every easing curve is computed in Q0.8
-  fixed-point in `src/lib/anim.c`. The animation system that would normally lean
-  on floats does the same work in integers.
+  fixed-point in `src/lib/anim.c`.
 
 - **Two ways to make a syscall, one dispatcher.** The kernel runs at EL1, where a
   "system call" is a direct C call: `syscall(num, ...)` in `src/syscall/syscall.c`
   is a table lookup, not an `SVC` trap, and the GUI and shell still use it. An EL0
   program, by contrast, issues `svc #0`, which traps into the EL1 vector table and
-  is routed through the SAME `syscall_handler`. The EL0 path is additive; it did
-  not replace the direct-call path. Watching one dispatcher serve both a direct
-  call and a trapped `svc` is a compact way to see what a privilege boundary buys.
+  is routed through the same `syscall_handler`. The EL0 path is additive; it did
+  not replace the direct-call path.
 
 - **Security invariants you can re-check with one command.** A hardening pass
   added defenses that `make audit` verifies on every run: a stack-guard sentinel
@@ -67,8 +63,7 @@ from a kernel this small.
 
 ### A userspace program killed from the shell
 
-This works today. The ELF loader and the EL0 boundary it depends on are both
-shipped, and the shell drives them:
+The shell can load a program, list it and kill it:
 
 - `exec /hello` loads a static ELF64 off the filesystem and runs it at EL0. The
   embedded `/hello` is also run once on boot, so the serial log shows the loader
@@ -79,13 +74,8 @@ shipped, and the shell drives them:
 - `kill <pid>` reaps a registered process: it sets a flag the syscall handler
   honors at the program's next `svc` boundary.
 
-All three are proven headlessly by the test suite (`test_elf_load_run`,
-`test_process_kill_reap`, and the EL0 round-trip scenarios), which `make audit`
-gates. What is *not* here is a screenshot or screen recording of the sequence:
-capturing one needs a GPU-backed display, and the build and CI environment is
-headless. The visual capture is a known display-dependent follow-up, to be done
-on a machine with a display. No screenshot or clip has been fabricated to stand
-in for it.
+The test suite covers all three (`test_elf_load_run`, `test_process_kill_reap`,
+and the EL0 round-trip scenarios), and `make audit` runs them.
 
 ## Features
 
