@@ -16,7 +16,7 @@ AEOS is small on purpose, so you can read all of it in a few sittings. It is not
 - **Networking.** A minimal in-kernel stack (Ethernet, ARP, IPv4, ICMP echo) over a poll-driven virtio-net driver answers ARP for its own address and the `ping` command gets an ICMP echo reply from the QEMU slirp gateway.
 - **A wall clock.** A PL031 RTC driver reads the host wall-clock seconds and drives the taskbar clock and the boot log. `run-ramfb` runs QEMU with `-rtc base=localtime`, so the taskbar shows local time (the host timezone, with DST), not UTC.
 
-What it does not have:
+Its limits:
 
 - **No kernel W^X.** The kernel's code, rodata, data, heap, and stack share one RWX 1 GB block. Per-segment W^X exists only for loaded EL0 code, not the kernel image.
 - **No cross-core preemptive scheduling.** Cores come online and park in `wfe`; the round-robin scheduler runs on the primary. Interactive kill of a running EL0 program from a second prompt needs the preemption work that is the next milestone.
