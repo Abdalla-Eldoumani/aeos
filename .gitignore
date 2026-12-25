@@ -6,13 +6,9 @@ build/
 *.o
 *.s
 
-# Hand-written EL0 test sources (the *.s rule above is for generated build/*.s)
+# The user programs (*.s above is for the assembler files m4 writes)
 !tests/user/*.S
 !tests/user/*.s
-
-# Persistence files
-persist.bin
-flash0.img
 
 # Temporary files
 typescript.txt
