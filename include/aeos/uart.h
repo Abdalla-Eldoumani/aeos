@@ -56,37 +56,21 @@ void uart_init(void);
 void uart_putc(char c);
 
 /**
- * Send a null-terminated string to the UART
- * @param s String to send
- */
-void uart_puts(const char *s);
-
-/**
- * Receive a single character from the UART (blocking)
- * @return Character received
+ * Receive a character. If there is none yet, other threads run until there is.
  */
 char uart_getc(void);
 
 /**
- * Check if data is available to read from the UART (non-blocking)
- * @return true if data is available, false otherwise
+ * Whether uart_getc would return at once.
  */
 bool uart_data_available(void);
 
-/**
- * Write a buffer of data to the UART
- * @param buf Buffer containing data to write
- * @param len Number of bytes to write
- * @return Number of bytes written
- */
-size_t uart_write(const char *buf, size_t len);
+#define CTRL_C  0x03
 
 /**
- * Read data from the UART into a buffer
- * @param buf Buffer to store received data
- * @param len Maximum number of bytes to read
- * @return Number of bytes read
+ * Whether Ctrl+C has been typed. If so, it and everything typed before it are
+ * thrown away.
  */
-size_t uart_read(char *buf, size_t len);
+bool uart_take_ctrl_c(void);
 
 #endif /* AEOS_UART_H */
