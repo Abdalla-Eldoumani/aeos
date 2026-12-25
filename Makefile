@@ -139,7 +139,7 @@ LINES_STUB_O    = $(BUILD_DIR)/kernel/line_data_stub.o
 
 KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 
-.PHONY: all clean run run-gui debug test boot-test dump help
+.PHONY: all clean run run-gui debug test boot-test check dump help
 
 all: $(KERNEL_ELF)
 
@@ -264,6 +264,9 @@ boot-test: $(KERNEL_ELF)
 		echo "The test kernel stopped before the end"; exit 1; fi
 	@grep -aq 'TEST RESULTS: [1-9][0-9]* PASSED, 0 FAILED' $(BUILD_DIR)/test.log
 
+check: all
+	@python3 scripts/check.py $(KERNEL_ELF)
+
 dump: $(KERNEL_ELF)
 	$(OBJDUMP) -d $(KERNEL_ELF) > $(BUILD_DIR)/kernel.asm
 	@echo "Wrote $(BUILD_DIR)/kernel.asm"
@@ -273,6 +276,7 @@ help:
 	@echo "make run-gui   boot to the desktop in a window"
 	@echo "make run       boot to the shell in this terminal (Ctrl+A X quits QEMU)"
 	@echo "make test      build the test kernel and run its scenarios"
+	@echo "make check     boot the kernel and try it from the outside"
 	@echo "make debug     boot and wait for gdb on port 1234"
 	@echo "make dump      disassemble the kernel"
 	@echo "make clean     delete build/"
