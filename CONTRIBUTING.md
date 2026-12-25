@@ -1,40 +1,25 @@
 # Contributing
 
-AEOS is an educational kernel. Patches that improve clarity, correctness, or coverage are welcome; patches that add scope without raising the floor are not.
+Bug reports and patches are welcome. AEOS stays small enough to read, so if you want to add something big, open an issue first.
 
-## Before you start
+[ARCHITECTURE.md](ARCHITECTURE.md) is the page to read before the code. The README has the list of packages you need.
 
-- Read `README.md` for what AEOS is and the bounded form each subsystem takes (MMU on, an EL0/EL1 boundary running a loaded ELF, SMP cores online, a minimal ARP/ICMP net stack, a PL031 wall clock) plus the honest remaining gaps (no kernel W^X, no cross-core preemptive scheduling, no TCP/UDP/DHCP/DNS).
-- Read `ARCHITECTURE.md` for boot order, subsystem dependencies, and the runtime data flows, then the matching section under `docs/` for a code walkthrough of the area you plan to touch. These are the authoritative in-repo references.
-
-## Build and test
+## Before you send a patch
 
 ```bash
-make            # build kernel.elf
-make run-ramfb  # graphical desktop (recommended)
-make run        # text mode over UART
-make test       # build TEST=1, run the in-kernel test runner, exit 0 only on all-pass
-make clean
+make            # builds build/release/kernel.elf
+make test       # boots a kernel that runs the tests inside itself
+make check      # boots the normal one and tries it from the outside
+make run-gui    # the desktop, to look at it yourself
 ```
 
-The `run*` targets launch QEMU with `-smp 4` and a virtio-net device (`-netdev user,id=net0 -device virtio-net-device,netdev=net0`), so the SMP bringup and the `ping 10.0.2.2` path are live; the kernel also boots without the net device (the probe no-ops).
+CI runs the first three, and looks for `TODO`, `FIXME`, `XXX` and `HACK` in the source.
 
-`make test` is the gate. CI runs `make`, `make TEST=1`, `make test`, and a `grep` that fails the build on any new `TODO`/`FIXME`/`XXX`/`HACK` marker in tracked source.
-
-A clean headless boot is the second check (no display needed): boot the production kernel and confirm it reaches the WM loop without faulting.
-
-```bash
-timeout 25 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
-  -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device \
-  -netdev user,id=net0 -device virtio-net-device,netdev=net0 \
-  -display none -serial stdio -semihosting-config enable=on,target=native \
-  -rtc base=localtime -kernel kernel.elf
-# healthy: timeout exit 124 + "Starting window manager main loop" + no panic/abort
-```
+A bug fix should come with a test in `src/kernel/test_runner.c` that fails without it. If the bug only shows from the outside, like a wrong colour, put it in `scripts/check.py`.
 
 ## Verifying the GUI without a display
 
-`make test` and the boot check confirm the code compiles, links, and reaches the WM loop. They do NOT confirm the rendered pixels are right (a redraw that never fires, a window that paints blank, a click that lands on the wrong row). Verify those headlessly with `scripts/screenshot.py`, which drives QEMU over QMP: it captures the virtio-gpu scanout with `screendump` (works under `-display none`) and injects tablet clicks with `input-send-event`.
+`make test` can't tell you that the pixels are right. A redraw that never fires, a window that paints blank or a click that lands on the wrong row all pass. `scripts/screenshot.py` can. It drives QEMU over QMP: it captures the picture with `screendump`, which works under `-display none`, and injects clicks with `input-send-event`.
 
 ```bash
 make
@@ -49,46 +34,18 @@ python3 scripts/screenshot.py --name term --double 44,44 --out /tmp   # Terminal
 python3 scripts/screenshot.py --name files --double 124,44 --click 250,142 --before --out /tmp
 ```
 
-Open the PNGs and check the rendered result. This is how the redraw, clock, and click-highlight fixes were verified; do the same for any rendering, input, compositing, or window-behaviour change instead of asserting it from a green build.
+Open the PNGs and look at them. Do this for anything that changes how the desktop looks or takes input.
 
-## Coding style
+## Style
 
-- C, freestanding, no libc, no FP/SIMD (`-mgeneral-regs-only`).
-- File header banner on every `.c`: project name, file path, one-line description.
-- Function docstrings explain *why*, not *what*. Skip docstrings on obvious functions.
-- No globals outside file scope. Use `static` for file-private state.
-- Allocate via `kmalloc`/`kfree` only. Raw page calls live inside `mm/`.
-- `klog_info`/`klog_warn`/`klog_error`/`klog_fatal` for diagnostics. Plain `kprintf` only when you specifically don't want a `[INFO]` prefix.
-- Don't write marketing language: no "robust", "seamless", "leverage", "comprehensive", "powerful". Describe what the code does.
-- Don't write `// TODO:` markers; fix the issue or write a real comment that explains why the limitation exists.
+- C without a standard library and without floating point. The compiler flags see to the second.
+- Anything only one file uses is `static`.
+- `kmalloc` and `kfree` for memory. Whole pages are for `src/mm/` and the program loader.
+- `klog_info`, `klog_warn` and `klog_error` for the log, `kprintf` for what a command prints.
+- A comment says why. If the code already says it, leave the comment out.
 
-## Commit discipline
+## Commits
 
-- One file per commit. One logically inseparable change per commit.
-- Lowercase commit messages, imperative mood, brief.
-- No batched diffs. CI will merge a one-file commit; review will not merge a 10-file refactor.
-- Never `--amend` after a hook fails; make a new commit.
-- Never push `--force` to `master`/`main`.
+One file in each commit, with a short lowercase message that says what the change does.
 
-## Documentation
-
-- If you change behaviour described in `docs/<section>/README.md` or `implementation.md`, update both in the same change.
-- If you add a `.c` file to a subsystem, list it in that subsystem's `docs/` section.
-- If you change the boot order in `kernel_main`, mirror that in the Boot order section of `ARCHITECTURE.md`.
-
-## Pull request checklist
-
-- [ ] `make` succeeds clean.
-- [ ] `make test` reports `39 PASSED, 0 FAILED` (or however many scenarios exist when you read this).
-- [ ] No new `TODO`/`FIXME`/`XXX`/`HACK` markers.
-- [ ] The matching `docs/` section (and `ARCHITECTURE.md`, if boot order or data flow changed) reflects the change.
-- [ ] Commit history is one-file-per-commit, lowercase imperative messages.
-- [ ] Any UI change verified visually: `scripts/screenshot.py` capture (or a manual `make run-ramfb` run) with the screenshot in the PR description.
-
-## Reporting bugs
-
-Open an issue with: the exact `make` invocation, the kernel boot log up to the failure, and the host OS / QEMU version. If you have a backtrace from `build/crash.log`, paste that too.
-
-## License
-
-By contributing you agree your changes are released under the same MIT license as the rest of the project (see `LICENSE`).
+If you change what a page in `docs/` describes, change the page too.
