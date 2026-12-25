@@ -4,6 +4,7 @@
  * Description: Window Manager implementation
  * ============================================================================ */
 
+#include <aeos/net.h>
 #include <aeos/wm.h>
 #include <aeos/window.h>
 #include <aeos/event.h>
@@ -715,6 +716,7 @@ void wm_run(void)
         /* Poll input devices */
         event_poll();
         virtio_input_poll();
+        net_poll();
 
         /* Process all pending events */
         while (event_pop(&event)) {
