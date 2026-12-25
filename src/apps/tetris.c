@@ -527,7 +527,8 @@ tetris_t *tetris_create(void)
     memset(t, 0, sizeof(*t));
 
     t->window = window_create("Tetris", 80, 40,
-                              TET_CLIENT_W, TET_CLIENT_H,
+                              TET_CLIENT_W + 2 * WINDOW_BORDER_WIDTH,
+                              TET_CLIENT_H + WINDOW_TITLE_HEIGHT + WINDOW_BORDER_WIDTH,
                               WINDOW_FLAG_VISIBLE | WINDOW_FLAG_DECORATED);
     if (t->window == NULL) {
         kfree(t);
