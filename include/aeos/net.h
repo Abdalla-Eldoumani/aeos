@@ -192,4 +192,6 @@ int icmp_send_echo(const uint8_t dst_ip[4], const uint8_t dst_mac[6],
  */
 int net_ping(const uint8_t dst_ip[4]);
 
+void net_poll(void);
+
 #endif /* AEOS_NET_H */
