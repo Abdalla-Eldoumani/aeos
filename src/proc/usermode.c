@@ -108,6 +108,7 @@ __asm__(
     "    ldp  x29, x30, [x9, #80]\n"   /* restore caller FP + caller return addr */
     "    ldr  x10, [x9, #96]\n"
     "    mov  sp, x10\n"               /* back to caller's call-boundary sp */
+    "    msr  daifclr, #2\n"           /* the svc that brought us here masked IRQs */
     "    ret\n"                        /* unwind into usermode_run_payload */
     ".size usermode_return, .-usermode_return\n");
 
