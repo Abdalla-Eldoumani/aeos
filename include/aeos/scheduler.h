@@ -37,10 +37,11 @@ void yield(void);
 void sleep_ms(uint32_t ms);
 
 /**
- * Called by the timer interrupt 100 times a second. It wakes sleepers and takes
- * the CPU from a thread whose time slice is over.
+ * Called by the timer interrupt 100 times a second, with how many ticks have
+ * passed since the last call. It wakes sleepers and takes the CPU from a thread
+ * whose time slice is over.
  */
-void scheduler_tick(void);
+void scheduler_tick(uint32_t ticks);
 
 /**
  * End the calling thread. process_exit is the one to call.
