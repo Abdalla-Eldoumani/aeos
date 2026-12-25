@@ -1,7 +1,7 @@
 /* ============================================================================
  * AEOS - Abdalla's Educational Operating System
  * File: include/aeos/process.h
- * Description: Process management interface
+ * Description: Threads: creating, listing, ending and killing them
  * ============================================================================ */
 
 #ifndef AEOS_PROCESS_H
@@ -9,96 +9,45 @@
 
 #include <aeos/types.h>
 
-/* Forward declaration for VFS file descriptor table */
 struct vfs_fd_table;
 
-/* Process stack size (4KB per process) */
-#define PROCESS_STACK_SIZE  4096
+/* The network code keeps two frames of 2 KB on its stack, so 4 KB is too few. */
+#define PROCESS_STACK_SIZE  16384
 
-/* Maximum length of a process name including the NUL terminator. The PCB owns
- * a fixed copy of the name, so a caller may pass a transient string. */
 #define PROCESS_NAME_MAX    32
 
-/**
- * Process states
- */
 typedef enum {
-    PROCESS_READY,      /* Ready to run */
-    PROCESS_RUNNING,    /* Currently executing */
-    PROCESS_BLOCKED,    /* Waiting for resource */
-    PROCESS_ZOMBIE      /* Exited, awaiting cleanup */
+    PROCESS_READY,
+    PROCESS_RUNNING,
+    PROCESS_BLOCKED,    /* asleep until wake_tick */
+    PROCESS_ZOMBIE      /* exited, its memory not freed yet */
 } process_state_t;
 
-/**
- * Process Control Block (PCB)
- * Contains all information needed to manage a process
- */
 typedef struct process {
-    /* Process identification */
-    uint64_t pid;                   /* Process ID */
-    process_state_t state;          /* Current state */
-    char name[PROCESS_NAME_MAX];    /* Process name (for debugging) */
+    uint64_t pid;
+    process_state_t state;
+    char name[PROCESS_NAME_MAX];
 
-    /* CPU context (callee-saved registers per ARM64 ABI) */
-    uint64_t x19, x20, x21, x22;    /* Callee-saved GPRs */
+    /* The registers a function call has to preserve. The rest are on the
+     * thread's stack by the time it is switched out. */
+    uint64_t x19, x20, x21, x22;
     uint64_t x23, x24, x25, x26;
-    uint64_t x27, x28, x29;         /* x29 = Frame Pointer */
-    uint64_t x30;                   /* Link Register (return address) */
-    uint64_t sp;                    /* Stack Pointer */
+    uint64_t x27, x28, x29;
+    uint64_t x30;
+    uint64_t sp;
 
-    /* Memory management */
-    void *stack_base;               /* Base of stack allocation */
-    size_t stack_size;              /* Stack size (bytes) */
+    void *stack_base;
+    struct vfs_fd_table *fd_table;
 
-    /* File system */
-    struct vfs_fd_table *fd_table;  /* File descriptor table */
+    struct process *next;           /* link in whichever scheduler list it is on */
+    struct process *reg_next;       /* link in the list of every process */
 
-    /* Scheduling */
-    struct process *next;           /* Next process in scheduler queue */
-    uint64_t time_slice;            /* Time quantum (for preemptive scheduling) */
-    uint64_t total_time;            /* Total CPU time used */
-    uint64_t heap_bytes;            /* Bytes attributable to this PCB: its own
-                                     * struct + its kernel stack + (for a full
-                                     * process) its fd table. NOT a global heap
-                                     * profile: the kernel heap is shared
-                                     * (heap_get_stats is global-only) and kmalloc
-                                     * has no owner argument, so true per-process
-                                     * attribution is out of scope (the full
-                                     * profiler is deferred). A DISPLAY/diagnostic
-                                     * field read by cmd_ps; no invariant depends
-                                     * on it. Set at create in process_create
-                                     * (struct + stack + fd table) and in the
-                                     * registry-only minters user_proc_register /
-                                     * process_register_system (struct only - they
-                                     * allocate no stack and no fd table). */
-
-    /* Registry (SCHEDULER-INDEPENDENT). reg_next links the PCB onto a parallel
-     * list (registry_head in process.c) used by ps and process_kill; it is
-     * DISTINCT from the scheduler's next pointer so the registry never touches
-     * the run queue. kill_requested is set by process_kill and honored at the
-     * EL0 syscall boundary via the loader's current_user_proc pointer. */
-    struct process *reg_next;       /* Next process in the enumeration registry */
-    bool kill_requested;            /* Kill flag, honored at the next EL0 svc */
-    bool killable;                  /* Only a user_proc_register'd EL0 run is
-                                     * killable. process_create leaves this false
-                                     * so process_kill refuses idle (PID 1) and
-                                     * kernel threads. */
-    uint32_t last_cpu;              /* The cpu id this process last ran on / was
-                                     * last touched on, set from smp_cpu_id()
-                                     * (0 = the primary). Initialized in
-                                     * process_create / user_proc_register /
-                                     * process_register_system and refreshed in
-                                     * process_set_current. A DISPLAY/diagnostic
-                                     * field (cmd_ps reads it); no invariant
-                                     * depends on its precise value, so the
-                                     * cross-core write needs no lock (an aligned
-                                     * uint32_t store is atomic on AArch64).
-                                     * EXCEPTION: for the per-core idle markers
-                                     * (idle/cpuN) last_cpu is the REPRESENTED
-                                     * core (cpuN's marker = N), not the
-                                     * registrar's core, so ps's CPU column shows
-                                     * cores 0..3 in the bounded scope. */
-
+    uint64_t time_slice;            /* ticks left before the next thread's turn */
+    uint64_t wake_tick;
+    uint64_t total_time;            /* ticks it was running for */
+    uint64_t heap_bytes;            /* what its PCB, stack and file table take */
+    uint32_t cpu;
+    bool killable;
 } process_t;
 
 /* context.asm saves and restores at these offsets. */
@@ -106,91 +55,75 @@ _Static_assert(__builtin_offsetof(process_t, x19) == 0x30, "update context.asm")
 _Static_assert(__builtin_offsetof(process_t, x29) == 0x80, "update context.asm");
 _Static_assert(__builtin_offsetof(process_t, sp) == 0x90, "update context.asm");
 
-/**
- * Process entry point function type
- */
 typedef void (*process_entry_t)(void);
 
 /**
- * Create a new process
+ * Start a thread at entry_point. It ends when that function returns or calls
+ * process_exit. Only a thread created with killable set can be ended from
+ * outside.
  *
- * @param entry_point Function to execute
- * @param name Process name (for debugging)
- * @return Pointer to new PCB, or NULL on failure
+ * Returns the pid, or 0 if there is no memory for it. There is no pointer to
+ * return: by the time the caller looks, the thread may be over and freed.
  */
-process_t *process_create(process_entry_t entry_point, const char *name);
+uint64_t process_create(process_entry_t entry_point, const char *name, bool killable);
 
 /**
- * Exit current process
- * Marks process as ZOMBIE and yields to scheduler
+ * Build a PCB with its stack without queueing it. The scheduler makes its idle
+ * thread this way.
+ */
+process_t *process_new(process_entry_t entry_point, const char *name);
+
+/**
+ * End the calling thread.
  */
 void process_exit(void) __attribute__((noreturn));
 
 /**
- * Get current running process
- *
- * @return Pointer to current process PCB
+ * End another thread by pid and free it. Returns 0, or -1 if there is no such
+ * process or it is not killable.
+ */
+int process_kill(uint64_t pid);
+
+/**
+ * Whether a process with this pid still exists.
+ */
+bool process_alive(uint64_t pid);
+
+/**
+ * The thread this is called from. NULL until scheduler_init has run.
  */
 process_t *process_current(void);
 
 /**
- * Initialize process subsystem
- * Creates the kernel idle process
+ * Free a PCB that is on no list, with its stack and file table.
  */
-void process_init(void);
+void process_free(process_t *proc);
 
 /**
- * Set current running process (internal - called by scheduler)
- *
- * @param proc Process to set as current
- */
-void process_set_current(process_t *proc);
-
-/**
- * Link/unlink a PCB on the SCHEDULER-INDEPENDENT enumeration registry (reg_next +
- * registry_head), distinct from the scheduler run queue. process_create calls
- * process_register so every created process shows in ps; process_exit calls
- * process_unregister so a reaped process leaves the registry.
+ * Put a PCB on the list that ps shows.
  */
 void process_register(process_t *proc);
-void process_unregister(process_t *proc);
 
 /**
- * Head of the registry list; walk it via proc->reg_next (NULL-terminated) to
- * enumerate live processes (pid/name/state) without touching the scheduler.
- */
-process_t *process_registry_head(void);
-
-/**
- * Mint a REGISTRY-ONLY PCB for a synchronous EL0 run: a heap PCB with pid,
- * name, state=PROCESS_RUNNING, kill_requested=false, prepended on the registry.
- * It is NEVER enqueued in the scheduler (no scheduler_add_process, no kernel
- * stack), so ready_head stays NULL and the dormant scheduler is not woken - the
- * synchronous-run boot-stability invariant. The caller frees it (process_unregister +
- * kfree) after the run. Returns the PCB, or NULL on allocation failure.
- */
-process_t *user_proc_register(const char *name);
-
-/**
- * Mint a REGISTRY-ONLY system marker PCB (heap PCB, fresh pid, name,
- * state=PROCESS_RUNNING, prepended on the registry, NOT enqueued so ready_head
- * stays NULL). Like user_proc_register but killable=false, so process_kill
- * refuses it - the same as idle (PID 1) and kernel threads. Used by the
- * SMP per-core idle markers ("idle/cpuN") so they appear in ps without being
- * arm-able by `kill`. Returns the PCB, or NULL on allocation failure.
+ * List a core's idle loop in ps. There is no thread behind it: the other cores
+ * don't run the scheduler.
  */
 process_t *process_register_system(const char *name);
 
+/* One line of ps. */
+typedef struct {
+    uint64_t pid;
+    process_state_t state;
+    uint32_t cpu;
+    uint64_t total_time;
+    uint64_t heap_bytes;
+    char name[PROCESS_NAME_MAX];
+} process_info_t;
+
 /**
- * Look up a registered process by pid and set its kill_requested flag, honored
- * at the next EL0 syscall boundary (via the loader's current_user_proc pointer).
- * Returns 0 if a KILLABLE process with that pid is registered, negative
- * otherwise. A PCB is killable only if user_proc_register minted it (an EL0
- * run); idle (PID 1) and kernel threads are not killable, so `kill 1` is refused
- * rather than reported as a misleading success. This reaps a
- * synchronously-running EL0 program at its next svc, NOT a concurrently-running
- * one (there is no cross-core preemption).
+ * Copy up to max processes into out, oldest first, and return how many there
+ * are. A copy, because a thread can exit while the caller is still printing.
  */
-int process_kill(uint64_t pid);
+uint32_t process_list(process_info_t *out, uint32_t max);
 
 #endif /* AEOS_PROCESS_H */
