@@ -42,15 +42,18 @@ static inline void set_alarm(uint64_t when)
 
 static void timer_irq_handler(void)
 {
-    timer.ticks++;
+    uint32_t due = 0;
 
-    /* Counted from when this tick was due and not from now, so ticks that come
-     * late don't add up to a slow clock. This also clears the interrupt. */
-    timer.next += timer.interval;
-    set_alarm(timer.next);
+    /* More than one when the host was busy and didn't run us for a while. */
+    do {
+        timer.next += timer.interval;
+        due++;
+    } while (counter() >= timer.next);
+    timer.ticks += due;
+    set_alarm(timer.next);      /* also clears the interrupt */
 
     stack_guard_check(process_current(), 0);
-    scheduler_tick();
+    scheduler_tick(due);
 }
 
 void timer_init(void)
