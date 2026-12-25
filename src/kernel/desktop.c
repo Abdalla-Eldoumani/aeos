@@ -6,563 +6,359 @@
 
 #include <aeos/desktop.h>
 #include <aeos/framebuffer.h>
-#include <aeos/wm.h>
-#include <aeos/timer.h>
-#include <aeos/pl031.h>
 #include <aeos/kprintf.h>
+#include <aeos/pl031.h>
+#include <aeos/smp.h>
 #include <aeos/string.h>
-#include <aeos/gui.h>
 #include <aeos/theme.h>
+#include <aeos/timer.h>
+#include <aeos/window.h>
+#include <aeos/wm.h>
 
-/* Color scheme. Hover and selected variants reuse the same theme token until
- * decorations are redone. ICON_SELECTED_BG and ICON_LABEL_BG are alpha
- * overlays that the framebuffer draws as opaque today; keep them as one-offs. */
-#define DESKTOP_BG_TOP      THEME_BG_GRADIENT_TOP
-#define DESKTOP_BG_BOTTOM   THEME_BG_GRADIENT_BOT
-#define TASKBAR_BG          THEME_SURFACE_1
-#define TASKBAR_BORDER      THEME_BORDER_SUBTLE
-#define START_BTN_BG        THEME_SUCCESS
-#define START_BTN_HOVER     THEME_SUCCESS
-#define ICON_SELECTED_BG    0x4000aaff  /* Semi-transparent blue */
-#define ICON_LABEL_BG       0xC0000000  /* Semi-transparent black */
-#define CLOCK_COLOR         THEME_TEXT_PRIMARY
-#define TASKBAR_BTN_BG      THEME_SURFACE_2
-#define TASKBAR_BTN_ACTIVE  THEME_SURFACE_3
-#define TASKBAR_BTN_BORDER  THEME_BORDER_SUBTLE
+/* Icons, in two columns */
+#define ICON_SIZE         48
+#define ICON_LABEL_HEIGHT 16
+#define ICON_COLUMN       80
+#define ICON_ROW          84
+#define ICON_MARGIN       20
+#define MAX_ICONS         8
 
-/* Desktop state */
+/* Taskbar */
+#define TASKBAR_Y         (FB_HEIGHT - TASKBAR_HEIGHT)
+#define START_WIDTH       60
+#define BUTTONS_X         (START_WIDTH + 12)
+#define BUTTON_MAX_WIDTH  128
+#define BUTTON_GAP        4
+#define CLOCK_X           (FB_WIDTH - 72)
+
+/* Start menu: a row for each icon, a line, and a row to shut down */
+#define MENU_X            4
+#define MENU_WIDTH        150
+#define MENU_ROW          24
+#define MENU_PAD          6
+#define MENU_LINE         9
+
+#define DOUBLE_CLICK_MS   500
+
+typedef struct {
+    const char *name;
+    icon_shape_t shape;
+    uint32_t color;
+    void (*launch)(void);
+    int32_t x;
+    int32_t y;
+} icon_t;
+
 static struct {
-    desktop_icon_t icons[MAX_DESKTOP_ICONS];
-    uint32_t icon_count;
-    int32_t selected_icon;
-    bool start_menu_visible;
-    bool initialized;
-    uint64_t last_click_time;
-    int32_t last_click_icon;
-} desktop;
+    icon_t icons[MAX_ICONS];
+    int icon_count;
+    int selected;               /* -1 for none */
+    uint64_t selected_ms;       /* when it was clicked */
+    bool menu_open;
+} desktop = { .selected = -1 };
 
-/**
- * Draw a simple icon (geometric shape)
- */
-static void draw_icon_shape(int32_t x, int32_t y, uint32_t color, int type)
+/* ============================================================================
+ * Icons
+ * ============================================================================ */
+
+/* A square outline with a black inside */
+static void draw_screen(int32_t x, int32_t y, uint32_t color)
 {
-    int32_t cx = x + ICON_WIDTH / 2;
-    int32_t cy = y + ICON_HEIGHT / 2;
-
-    switch (type) {
-        case 0:  /* Terminal - rectangle with > prompt */
-            fb_fill_rect(x + 4, y + 4, ICON_WIDTH - 8, ICON_HEIGHT - 8, color);
-            fb_fill_rect(x + 8, y + 8, ICON_WIDTH - 16, ICON_HEIGHT - 16, 0xFF000000);
-            fb_puts(x + 12, y + 16, ">_", 0xFF00FF00, 0xFF000000);
-            break;
-
-        case 1:  /* Folder - folder shape */
-            fb_fill_rect(x + 4, y + 12, ICON_WIDTH - 8, ICON_HEIGHT - 16, color);
-            fb_fill_rect(x + 4, y + 8, 20, 8, color);
-            fb_fill_rect(x + 6, y + 14, ICON_WIDTH - 12, ICON_HEIGHT - 22, 0xFF000000);
-            break;
-
-        case 2:  /* Settings - gear (simplified as circle with notches) */
-            fb_fill_rect(cx - 16, cy - 4, 32, 8, color);
-            fb_fill_rect(cx - 4, cy - 16, 8, 32, color);
-            fb_fill_rect(cx - 12, cy - 12, 24, 24, color);
-            fb_fill_rect(cx - 8, cy - 8, 16, 16, DESKTOP_BG_TOP);
-            break;
-
-        case 3:  /* Info/About - circle with i */
-            fb_fill_rect(cx - 16, cy - 16, 32, 32, color);
-            fb_fill_rect(cx - 2, cy - 10, 4, 4, 0xFFFFFFFF);
-            fb_fill_rect(cx - 2, cy - 2, 4, 12, 0xFFFFFFFF);
-            break;
-
-        default:  /* Default - filled square */
-            fb_fill_rect(x + 4, y + 4, ICON_WIDTH - 8, ICON_HEIGHT - 8, color);
-            break;
-    }
+    fb_fill_rect(x + 4, y + 4, 40, 40, color);
+    fb_fill_rect(x + 8, y + 8, 32, 32, 0xFF000000);
 }
 
-/**
- * Draw a desktop icon
- */
-static void draw_desktop_icon(desktop_icon_t *icon, int type)
+static void draw_icon_shape(int32_t x, int32_t y, icon_shape_t shape, uint32_t color)
 {
-    int32_t label_width;
-    int32_t label_x;
+    static const uint8_t bars[] = { 8, 14, 10, 20, 26 };
+    static const char blocks[4][5] = { "r..b", "rr.b", "yrbb", "yyy." };
 
-    /* Selection highlight */
-    if (icon->selected) {
-        fb_fill_rect(icon->x - 4, icon->y - 4,
-                     ICON_WIDTH + 8, ICON_HEIGHT + ICON_LABEL_HEIGHT + 12,
-                     ICON_SELECTED_BG);
-    }
+    switch (shape) {
+    case ICON_TERMINAL:
+        draw_screen(x, y, color);
+        fb_puts(x + 12, y + 16, ">_", 0xFF00FF00, 0xFF000000);
+        break;
 
-    /* Draw icon shape */
-    draw_icon_shape(icon->x, icon->y, icon->icon_color, type);
+    case ICON_FOLDER:
+        fb_fill_rect(x + 4, y + 12, 40, 32, color);
+        fb_fill_rect(x + 4, y + 8, 20, 8, color);
+        fb_fill_rect(x + 6, y + 14, 36, 26, 0xFF000000);
+        break;
 
-    /* Draw label */
-    label_width = (int32_t)strlen(icon->name) * 8;
-    label_x = icon->x + (ICON_WIDTH - label_width) / 2;
+    case ICON_GEAR:
+        fb_fill_rect(x + 8, y + 20, 32, 8, color);
+        fb_fill_rect(x + 20, y + 8, 8, 32, color);
+        fb_fill_rect(x + 12, y + 12, 24, 24, color);
+        fb_fill_rect(x + 16, y + 16, 16, 16, THEME_BG_GRADIENT_TOP);
+        break;
 
-    /* Label background */
-    fb_fill_rect(label_x - 2, icon->y + ICON_HEIGHT + 2,
-                 label_width + 4, 12, ICON_LABEL_BG);
+    case ICON_INFO:
+        fb_fill_rect(x + 8, y + 8, 32, 32, color);
+        fb_fill_rect(x + 22, y + 14, 4, 4, 0xFFFFFFFF);
+        fb_fill_rect(x + 22, y + 22, 4, 12, 0xFFFFFFFF);
+        break;
 
-    /* Label text */
-    fb_puts(label_x, icon->y + ICON_HEIGHT + 4,
-            icon->name, THEME_TEXT_PRIMARY, ICON_LABEL_BG);
-}
-
-/**
- * Initialize desktop
- */
-void desktop_init(void)
-{
-    klog_info("Initializing desktop environment...");
-
-    memset(&desktop, 0, sizeof(desktop));
-    desktop.selected_icon = -1;
-    desktop.start_menu_visible = false;
-    desktop.initialized = true;
-    desktop.last_click_time = 0;
-    desktop.last_click_icon = -1;
-
-    klog_info("Desktop environment initialized");
-}
-
-/**
- * Draw desktop background (gradient)
- */
-void desktop_draw_background(void)
-{
-    uint32_t y;
-    uint32_t height = FB_HEIGHT - TASKBAR_HEIGHT;
-
-    /* Draw vertical gradient */
-    for (y = 0; y < height; y++) {
-        /* Interpolate between top and bottom colors */
-        int32_t r1 = (DESKTOP_BG_TOP >> 16) & 0xFF;
-        int32_t g1 = (DESKTOP_BG_TOP >> 8) & 0xFF;
-        int32_t b1 = DESKTOP_BG_TOP & 0xFF;
-
-        int32_t r2 = (DESKTOP_BG_BOTTOM >> 16) & 0xFF;
-        int32_t g2 = (DESKTOP_BG_BOTTOM >> 8) & 0xFF;
-        int32_t b2 = DESKTOP_BG_BOTTOM & 0xFF;
-
-        int32_t r = r1 + (r2 - r1) * (int32_t)y / (int32_t)height;
-        int32_t g = g1 + (g2 - g1) * (int32_t)y / (int32_t)height;
-        int32_t b = b1 + (b2 - b1) * (int32_t)y / (int32_t)height;
-
-        uint32_t color = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-
-        fb_fill_rect(0, y, FB_WIDTH, 1, color);
-    }
-}
-
-/**
- * Draw desktop icons
- */
-void desktop_draw_icons(void)
-{
-    uint32_t i;
-
-    for (i = 0; i < desktop.icon_count; i++) {
-        draw_desktop_icon(&desktop.icons[i], i);
-    }
-}
-
-/**
- * Draw taskbar
- */
-void desktop_draw_taskbar(void)
-{
-    uint32_t taskbar_y = FB_HEIGHT - TASKBAR_HEIGHT;
-    window_t *win;
-    int32_t btn_x;
-    char time_str[16];
-
-    /* Taskbar background */
-    fb_fill_rect(0, taskbar_y, FB_WIDTH, TASKBAR_HEIGHT, TASKBAR_BG);
-
-    /* Top border */
-    fb_fill_rect(0, taskbar_y, FB_WIDTH, 1, TASKBAR_BORDER);
-
-    /* Start button */
-    fb_fill_rect(4, taskbar_y + 4, START_BUTTON_WIDTH, TASKBAR_HEIGHT - 8, START_BTN_BG);
-    fb_puts(12, taskbar_y + 10, "AEOS", THEME_TEXT_PRIMARY, START_BTN_BG);
-
-    /* Window buttons */
-    btn_x = START_BUTTON_WIDTH + 12;
-    for (win = wm_get_window_list(); win != NULL; win = win->next) {
-        if (!(win->flags & WINDOW_FLAG_VISIBLE)) {
-            continue;
+    case ICON_KEYS:
+        draw_screen(x, y, color);
+        fb_fill_rect(x + 12, y + 12, 24, 6, color);
+        for (int i = 0; i < 6; i++) {
+            fb_fill_rect(x + 12 + (i % 3) * 9, y + 22 + (i / 3) * 9, 6, 6, color);
         }
+        break;
 
-        uint32_t btn_bg = (win->flags & WINDOW_FLAG_FOCUSED) ?
-                          TASKBAR_BTN_ACTIVE : TASKBAR_BTN_BG;
-
-        /* Button background */
-        fb_fill_rect(btn_x, taskbar_y + 4,
-                     TASKBAR_BUTTON_WIDTH, TASKBAR_HEIGHT - 8, btn_bg);
-        fb_draw_rect(btn_x, taskbar_y + 4,
-                     TASKBAR_BUTTON_WIDTH, TASKBAR_HEIGHT - 8, TASKBAR_BTN_BORDER);
-
-        /* Truncate title if needed */
-        char short_title[16];
-        strncpy(short_title, win->title, 14);
-        short_title[14] = '\0';
-        if (strlen(win->title) > 14) {
-            short_title[13] = '.';
-            short_title[14] = '.';
-            short_title[15] = '\0';
+    case ICON_GRAPH:
+        draw_screen(x, y, color);
+        for (int i = 0; i < 5; i++) {
+            fb_fill_rect(x + 10 + i * 6, y + 38 - bars[i], 4, bars[i], color);
         }
+        break;
 
-        fb_puts(btn_x + 8, taskbar_y + 10, short_title, THEME_TEXT_PRIMARY, btn_bg);
-
-        btn_x += TASKBAR_BUTTON_WIDTH + 4;
-
-        /* Stop if we run out of space */
-        if (btn_x > FB_WIDTH - 100) {
-            break;
+    case ICON_PAGE:
+        /* The corner at the top right is folded over. */
+        fb_fill_rect(x + 9, y + 4, 22, 40, color);
+        fb_fill_rect(x + 31, y + 12, 8, 32, color);
+        for (int i = 0; i < 4; i++) {
+            fb_fill_rect(x + 14, y + 16 + i * 6, i == 3 ? 12 : 20, 2, THEME_BG_DEEP);
         }
+        break;
+
+    case ICON_BLOCKS:
+        for (int i = 0; i < 16; i++) {
+            char block = blocks[i / 4][i % 4];
+            if (block != '.') {
+                fb_fill_rect(x + 4 + (i % 4) * 10, y + 4 + (i / 4) * 10, 9, 9,
+                             block == 'r' ? color : block == 'b' ? THEME_ACCENT : THEME_WARNING);
+            }
+        }
+        break;
     }
-
-    /* Clock: the PL031 RTC wall-clock time (H:M:S; local time, since run-ramfb
-     * runs QEMU with -rtc base=localtime so the host timezone drives it),
-     * refreshed each frame by the 30 FPS WM redraw. Replaces the old uptime
-     * counter. */
-    pl031_format_hms(pl031_now_seconds(), time_str, sizeof(time_str));
-
-    /* "HH:MM:SS" is 8 glyphs and fb_puts_large advances 8 px each, so the string
-     * is 64 px wide. The old uptime clock was "HH:MM" (40 px) and fit at
-     * FB_WIDTH - 48; the 8-char wall clock needs FB_WIDTH - 72 to keep the same
-     * 8 px right margin, otherwise the seconds run past FB_WIDTH and clip. */
-    fb_puts_large(FB_WIDTH - 72, taskbar_y + 8, time_str, CLOCK_COLOR, TASKBAR_BG);
 }
 
-/**
- * Draw start menu
- */
-/* Start-menu app entries (in display order). Index in this array also feeds
- * the click dispatch in handle_start_menu_click. */
-static const struct {
-    const char *label;
-    uint32_t    swatch;
-} START_MENU_APPS[] = {
-    { "Terminal", THEME_SUCCESS     },
-    { "Files",    THEME_WARNING     },
-    { "Settings", THEME_ACCENT_DIM  },
-    { "About",    THEME_ACCENT      },
-    { "Calc",     THEME_ACCENT      },
-    { "SysMon",   THEME_SUCCESS     },
-    { "Notes",    THEME_WARNING     },
-    { "Tetris",   THEME_DANGER      },
-};
-#define START_MENU_APP_COUNT \
-    (int)(sizeof(START_MENU_APPS) / sizeof(START_MENU_APPS[0]))
-
-#define START_MENU_ITEM_H    24
-#define START_MENU_SEP_H     12
-#define START_MENU_PAD       8
-#define START_MENU_WIDTH    150
-
-static int start_menu_height(void)
+static void draw_icon(const icon_t *icon, bool selected)
 {
-    /* main apps + separator + 2 system rows + padding top/bottom */
-    return START_MENU_PAD
-         + START_MENU_APP_COUNT * START_MENU_ITEM_H
-         + START_MENU_SEP_H
-         + 2 * START_MENU_ITEM_H
-         + START_MENU_PAD;
+    int32_t label_x = icon->x + (ICON_SIZE - (int32_t)strlen(icon->name) * 8) / 2;
+
+    if (selected) {
+        fb_blend_rect(icon->x - 10, icon->y - 4, ICON_SIZE + 20,
+                      ICON_SIZE + ICON_LABEL_HEIGHT + 8, THEME_ACCENT, 64);
+    }
+    draw_icon_shape(icon->x, icon->y, icon->shape, icon->color);
+    fb_puts(label_x, icon->y + ICON_SIZE + 4, icon->name, THEME_TEXT_PRIMARY, FB_NO_BACKGROUND);
 }
 
-static void draw_start_menu(void)
+void desktop_add_icon(const char *name, icon_shape_t shape, uint32_t color, void (*launch)(void))
 {
-    int32_t menu_x = 4;
-    int32_t menu_height = start_menu_height();
-    int32_t menu_y = FB_HEIGHT - TASKBAR_HEIGHT - menu_height - 4;
-    int32_t menu_width = START_MENU_WIDTH;
-    int32_t item_y;
-    int     i;
-
-    if (!desktop.start_menu_visible) {
+    if (desktop.icon_count == MAX_ICONS) {
+        klog_error("No room on the desktop for %s", name);
         return;
     }
-
-    fb_fill_rect(menu_x, menu_y, menu_width, menu_height, TASKBAR_BG);
-    fb_draw_rect(menu_x, menu_y, menu_width, menu_height, TASKBAR_BORDER);
-
-    item_y = menu_y + START_MENU_PAD;
-    for (i = 0; i < START_MENU_APP_COUNT; i++) {
-        fb_fill_rect(menu_x + 12, item_y + 2, 8, 8, START_MENU_APPS[i].swatch);
-        fb_puts(menu_x + 26, item_y, START_MENU_APPS[i].label,
-                THEME_TEXT_PRIMARY, TASKBAR_BG);
-        item_y += START_MENU_ITEM_H;
-    }
-
-    /* Separator */
-    fb_fill_rect(menu_x + 8, item_y, menu_width - 16, 1, TASKBAR_BORDER);
-    item_y += START_MENU_SEP_H;
-
-    fb_puts(menu_x + 26, item_y, "Text Mode", THEME_TEXT_SECONDARY, TASKBAR_BG);
-    item_y += START_MENU_ITEM_H;
-
-    fb_fill_rect(menu_x + 12, item_y + 2, 8, 8, THEME_DANGER);
-    fb_puts(menu_x + 26, item_y, "Shutdown", THEME_DANGER, TASKBAR_BG);
+    int n = desktop.icon_count++;
+    desktop.icons[n] = (icon_t){
+        .name = name, .shape = shape, .color = color, .launch = launch,
+        .x = ICON_MARGIN + (n % 2) * ICON_COLUMN,
+        .y = ICON_MARGIN + (n / 2) * ICON_ROW,
+    };
 }
 
-/**
- * Full desktop paint
- */
 void desktop_paint(void)
 {
-    desktop_draw_background();
-    desktop_draw_icons();
-    desktop_draw_taskbar();
-    draw_start_menu();
+    /* From one colour at the top to another at the bottom */
+    for (int32_t y = 0; y < TASKBAR_Y; y++) {
+        uint32_t color = 0xFF000000u;
+        for (int shift = 0; shift <= 16; shift += 8) {
+            int32_t top = (THEME_BG_GRADIENT_TOP >> shift) & 0xFF;
+            int32_t bottom = (THEME_BG_GRADIENT_BOT >> shift) & 0xFF;
+            color |= (uint32_t)(top + (bottom - top) * y / TASKBAR_Y) << shift;
+        }
+        fb_fill_rect(0, y, FB_WIDTH, 1, color);
+    }
+    for (int i = 0; i < desktop.icon_count; i++) {
+        draw_icon(&desktop.icons[i], i == desktop.selected);
+    }
 }
 
-/**
- * Find icon at position
- */
-static int find_icon_at(int32_t x, int32_t y)
+void desktop_click(int32_t x, int32_t y)
 {
-    uint32_t i;
+    uint64_t now = timer_get_uptime_ms();
+    int before = desktop.selected;
 
-    for (i = 0; i < desktop.icon_count; i++) {
-        desktop_icon_t *icon = &desktop.icons[i];
-        if (x >= icon->x && x < icon->x + ICON_WIDTH &&
-            y >= icon->y && y < icon->y + ICON_HEIGHT + ICON_LABEL_HEIGHT) {
-            return i;
+    desktop.selected = -1;
+    for (int i = 0; i < desktop.icon_count; i++) {
+        const icon_t *icon = &desktop.icons[i];
+        if (x < icon->x || x >= icon->x + ICON_SIZE ||
+            y < icon->y || y >= icon->y + ICON_SIZE + ICON_LABEL_HEIGHT) {
+            continue;
+        }
+        if (i == before && now - desktop.selected_ms < DOUBLE_CLICK_MS) {
+            icon->launch();
+        } else {
+            desktop.selected = i;
+            desktop.selected_ms = now;
+        }
+        return;
+    }
+}
+
+/* ============================================================================
+ * Start menu
+ * ============================================================================ */
+
+static int32_t menu_height(void)
+{
+    return 2 * MENU_PAD + (desktop.icon_count + 1) * MENU_ROW + MENU_LINE;
+}
+
+static int32_t menu_y(void)
+{
+    return TASKBAR_Y - 4 - menu_height();
+}
+
+/* The row after the last icon is the one that shuts down. */
+static int32_t menu_row_y(int row)
+{
+    return menu_y() + MENU_PAD + row * MENU_ROW + (row == desktop.icon_count ? MENU_LINE : 0);
+}
+
+/* The row at a point, or -1. */
+static int menu_row_at(int32_t x, int32_t y)
+{
+    for (int row = 0; row <= desktop.icon_count; row++) {
+        if (x >= MENU_X && x < MENU_X + MENU_WIDTH &&
+            y >= menu_row_y(row) && y < menu_row_y(row) + MENU_ROW) {
+            return row;
         }
     }
-
     return -1;
 }
 
-/**
- * Handle start menu item click
- * Returns true if click was inside the menu and handled
- */
-static bool handle_start_menu_click(int32_t x, int32_t y)
+static void draw_menu(int32_t mouse_x, int32_t mouse_y)
 {
-    int32_t menu_x = 4;
-    int32_t menu_height = start_menu_height();
-    int32_t menu_y = FB_HEIGHT - TASKBAR_HEIGHT - menu_height - 4;
-    int32_t menu_width = START_MENU_WIDTH;
-    int32_t item_y, apps_block_h;
-    int     item_idx;
+    int lit = menu_row_at(mouse_x, mouse_y);
 
-    if (x < menu_x || x >= menu_x + menu_width ||
-        y < menu_y || y >= menu_y + menu_height) {
+    fb_fill_rect(MENU_X, menu_y(), MENU_WIDTH, menu_height(), THEME_SURFACE_1);
+    fb_draw_rect(MENU_X, menu_y(), MENU_WIDTH, menu_height(), THEME_BORDER_STRONG);
+    fb_fill_rect(MENU_X + 8, menu_row_y(desktop.icon_count) - MENU_LINE / 2 - 1,
+                 MENU_WIDTH - 16, 1, THEME_BORDER_STRONG);
+
+    for (int row = 0; row <= desktop.icon_count; row++) {
+        bool shut_down = row == desktop.icon_count;
+        const icon_t *icon = &desktop.icons[shut_down ? 0 : row];
+        int32_t y = menu_row_y(row);
+
+        if (row == lit) {
+            fb_fill_rect(MENU_X + 1, y, MENU_WIDTH - 2, MENU_ROW, THEME_SURFACE_3);
+        }
+        fb_fill_rect(MENU_X + 12, y + 8, 8, 8, shut_down ? THEME_DANGER : icon->color);
+        fb_puts_large(MENU_X + 30, y + 4, shut_down ? "Shut down" : icon->name,
+                      shut_down ? THEME_DANGER : THEME_TEXT_PRIMARY, FB_NO_BACKGROUND);
+    }
+}
+
+bool desktop_close_menu(void)
+{
+    bool was_open = desktop.menu_open;
+    desktop.menu_open = false;
+    return was_open;
+}
+
+/* ============================================================================
+ * Taskbar
+ * ============================================================================ */
+
+/* The windows in the order they were opened. The list is in the order they are
+ * stacked. */
+static window_t *next_opened(const window_t *previous)
+{
+    window_t *next = NULL;
+
+    for (window_t *win = wm_get_window_list(); win != NULL; win = win->next) {
+        if ((previous == NULL || win->id > previous->id) && (next == NULL || win->id < next->id)) {
+            next = win;
+        }
+    }
+    return next;
+}
+
+/* Buttons get narrower when there are many, so that every window has one. */
+static int32_t button_width(void)
+{
+    int32_t count = 1;
+    for (window_t *win = wm_get_window_list(); win != NULL && win->next != NULL; win = win->next) {
+        count++;
+    }
+    int32_t width = (CLOCK_X - BUTTONS_X) / count - BUTTON_GAP;
+    return width > BUTTON_MAX_WIDTH ? BUTTON_MAX_WIDTH : width < 1 ? 1 : width;
+}
+
+static void draw_taskbar(void)
+{
+    int32_t x = BUTTONS_X;
+    int32_t width = button_width();
+    size_t fits = width > 16 ? (size_t)(width - 16) / 8 : 0;
+    char text[BUTTON_MAX_WIDTH / 8];
+
+    fb_fill_rect(0, TASKBAR_Y, FB_WIDTH, TASKBAR_HEIGHT, THEME_SURFACE_1);
+    fb_fill_rect(0, TASKBAR_Y, FB_WIDTH, 1, THEME_BORDER_SUBTLE);
+
+    fb_fill_rect(4, TASKBAR_Y + 4, START_WIDTH, TASKBAR_HEIGHT - 8, THEME_SUCCESS);
+    fb_puts_large(4 + (START_WIDTH - 4 * 8) / 2, TASKBAR_Y + 8, "AEOS",
+                  THEME_BG_DEEP, FB_NO_BACKGROUND);
+
+    for (window_t *win = next_opened(NULL); win != NULL; win = next_opened(win)) {
+        fb_fill_rect(x, TASKBAR_Y + 4, width, TASKBAR_HEIGHT - 8,
+                     win->focused ? THEME_SURFACE_3 : THEME_SURFACE_2);
+        fb_draw_rect(x, TASKBAR_Y + 4, width, TASKBAR_HEIGHT - 8,
+                     win->focused ? THEME_BORDER_STRONG : THEME_BORDER_SUBTLE);
+        strncpy(text, win->title, fits);
+        text[fits] = '\0';
+        fb_puts_large(x + 8, TASKBAR_Y + 8, text, THEME_TEXT_PRIMARY, FB_NO_BACKGROUND);
+        x += width + BUTTON_GAP;
+    }
+
+    pl031_format_hms(pl031_now_seconds(), text, sizeof(text));
+    fb_puts_large(CLOCK_X, TASKBAR_Y + 8, text, THEME_TEXT_PRIMARY, FB_NO_BACKGROUND);
+}
+
+void desktop_paint_bars(int32_t mouse_x, int32_t mouse_y)
+{
+    draw_taskbar();
+    if (desktop.menu_open) {
+        draw_menu(mouse_x, mouse_y);
+    }
+}
+
+bool desktop_click_bars(int32_t x, int32_t y)
+{
+    bool was_open = desktop_close_menu();
+
+    if (was_open && x >= MENU_X && x < MENU_X + MENU_WIDTH && y >= menu_y() && y < TASKBAR_Y - 4) {
+        int row = menu_row_at(x, y);
+        if (row == desktop.icon_count) {
+            klog_info("Shutting down");
+            smp_power_off();
+        } else if (row >= 0) {
+            desktop.icons[row].launch();
+        }
+        return true;
+    }
+    if (y < TASKBAR_Y) {
         return false;
     }
 
-    item_y = y - (menu_y + START_MENU_PAD);
-    if (item_y < 0) {
+    if (x < START_WIDTH + 8) {
+        desktop.menu_open = !was_open;
         return true;
     }
-
-    apps_block_h = START_MENU_APP_COUNT * START_MENU_ITEM_H;
-
-    if (item_y < apps_block_h) {
-        item_idx = item_y / START_MENU_ITEM_H;
-    } else if (item_y < apps_block_h + START_MENU_SEP_H) {
-        desktop.start_menu_visible = false;
-        return true;
-    } else {
-        item_idx = START_MENU_APP_COUNT
-                 + (item_y - apps_block_h - START_MENU_SEP_H) / START_MENU_ITEM_H;
-    }
-
-    desktop.start_menu_visible = false;
-
-    if (item_idx < START_MENU_APP_COUNT) {
-        switch (item_idx) {
-        case 0: gui_launch_terminal();    break;
-        case 1: gui_launch_filemanager(); break;
-        case 2: gui_launch_settings();    break;
-        case 3: gui_launch_about();       break;
-        case 4: gui_launch_calculator();  break;
-        case 5: gui_launch_sysmon();      break;
-        case 6: gui_launch_notes();       break;
-        case 7: gui_launch_tetris();      break;
-        default: break;
+    if (x >= BUTTONS_X) {
+        window_t *win = next_opened(NULL);
+        for (int32_t n = (x - BUTTONS_X) / (button_width() + BUTTON_GAP); win != NULL && n > 0; n--) {
+            win = next_opened(win);
         }
-    } else {
-        switch (item_idx - START_MENU_APP_COUNT) {
-        case 0: /* Text Mode — not supported from GUI */ break;
-        case 1: wm_request_exit(); break;
-        default: break;
-        }
-    }
-
-    return true;
-}
-
-/**
- * Handle desktop click
- */
-void desktop_handle_click(int32_t x, int32_t y, bool double_click)
-{
-    int icon_idx;
-    uint64_t now = timer_get_uptime_ms();
-
-    /* Suppress unused parameter warning - we use our own timing-based detection */
-    (void)double_click;
-
-    /* Handle start menu item clicks first */
-    if (desktop.start_menu_visible) {
-        if (handle_start_menu_click(x, y)) {
-            return;  /* Click was inside menu and handled */
-        }
-        /* Click was outside menu — dismiss it */
-        desktop.start_menu_visible = false;
-    }
-
-    /* Deselect current icon */
-    if (desktop.selected_icon >= 0) {
-        desktop.icons[desktop.selected_icon].selected = false;
-    }
-
-    /* Find clicked icon */
-    icon_idx = find_icon_at(x, y);
-
-    if (icon_idx >= 0) {
-        /* Check for double-click */
-        if (icon_idx == desktop.last_click_icon &&
-            now - desktop.last_click_time < 500) {
-            /* Double-click - launch */
-            if (desktop.icons[icon_idx].on_launch) {
-                desktop.icons[icon_idx].on_launch();
-            }
-            desktop.selected_icon = -1;
-            desktop.icons[icon_idx].selected = false;
-        } else {
-            /* Single click - select */
-            desktop.selected_icon = icon_idx;
-            desktop.icons[icon_idx].selected = true;
-        }
-
-        desktop.last_click_icon = icon_idx;
-        desktop.last_click_time = now;
-    } else {
-        desktop.selected_icon = -1;
-        desktop.last_click_icon = -1;
-    }
-}
-
-/**
- * Add desktop icon
- */
-int desktop_add_icon(const char *name, uint32_t icon_color, void (*on_launch)(void))
-{
-    int col, row;
-
-    if (desktop.icon_count >= MAX_DESKTOP_ICONS) {
-        return -1;
-    }
-
-    desktop_icon_t *icon = &desktop.icons[desktop.icon_count];
-
-    strncpy(icon->name, name, 31);
-    icon->name[31] = '\0';
-    icon->icon_color = icon_color;
-    icon->on_launch = on_launch;
-    icon->selected = false;
-
-    /* Position in grid */
-    col = desktop.icon_count % 2;  /* 2 columns */
-    row = desktop.icon_count / 2;
-
-    icon->x = ICON_MARGIN + col * ICON_SPACING;
-    icon->y = ICON_MARGIN + row * (ICON_HEIGHT + ICON_LABEL_HEIGHT + 20);
-
-    desktop.icon_count++;
-
-    return desktop.icon_count - 1;
-}
-
-/**
- * Update taskbar
- */
-void desktop_update_taskbar(void)
-{
-    /* Nothing special needed - taskbar is redrawn each frame */
-}
-
-/**
- * Check if click is on taskbar
- */
-bool desktop_is_taskbar_click(int32_t y)
-{
-    return y >= (int32_t)(FB_HEIGHT - TASKBAR_HEIGHT);
-}
-
-/**
- * Handle taskbar click
- */
-void desktop_handle_taskbar_click(int32_t x, int32_t y)
-{
-    window_t *win;
-    int32_t btn_x;
-    (void)y;  /* Unused */
-
-    /* Start button */
-    if (x < START_BUTTON_WIDTH + 8) {
-        desktop_toggle_start_menu();
-        return;
-    }
-
-    /* Close start menu on other clicks */
-    desktop.start_menu_visible = false;
-
-    /* Window buttons */
-    btn_x = START_BUTTON_WIDTH + 12;
-    for (win = wm_get_window_list(); win != NULL; win = win->next) {
-        if (!(win->flags & WINDOW_FLAG_VISIBLE)) {
-            continue;
-        }
-
-        if (x >= btn_x && x < btn_x + TASKBAR_BUTTON_WIDTH) {
+        if (win != NULL) {
             wm_focus_window(win);
-            return;
-        }
-
-        btn_x += TASKBAR_BUTTON_WIDTH + 4;
-
-        if (btn_x > FB_WIDTH - 100) {
-            break;
         }
     }
-}
-
-/**
- * Get taskbar height
- */
-uint32_t desktop_get_taskbar_height(void)
-{
-    return TASKBAR_HEIGHT;
-}
-
-/**
- * Toggle start menu
- */
-void desktop_toggle_start_menu(void)
-{
-    desktop.start_menu_visible = !desktop.start_menu_visible;
-}
-
-/**
- * Is start menu visible
- */
-bool desktop_start_menu_visible(void)
-{
-    return desktop.start_menu_visible;
-}
-
-void desktop_dismiss_start_menu(void)
-{
-    desktop.start_menu_visible = false;
+    return true;
 }
 
 /* ============================================================================
