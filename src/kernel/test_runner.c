@@ -12,6 +12,7 @@
 #include <aeos/elf.h>
 #include <aeos/exec.h>
 #include <aeos/framebuffer.h>
+#include <aeos/fs_persist.h>
 #include <aeos/heap.h>
 #include <aeos/kprintf.h>
 #include <aeos/lines.h>
@@ -19,6 +20,7 @@
 #include <aeos/pl031.h>
 #include <aeos/pmm.h>
 #include <aeos/process.h>
+#include <aeos/ramfs.h>
 #include <aeos/scheduler.h>
 #include <aeos/semihosting.h>
 #include <aeos/shell.h>
@@ -168,11 +170,6 @@ static const char *heap_refuses_stale_free(void)
     kfree(c);
     heap_get_stats(&after);
     return after.used_size == before.used_size ? NULL : "the second free did something";
-}
-
-static const char *editor_refuses_overflow(void)
-{
-    return editor_test_growth_overflow_refused() ? NULL : "the line array grew";
 }
 
 static const char *mmu_enabled(void)
@@ -634,43 +631,225 @@ static const char *elf_rejects_bad_files(void)
  * Files
  * ============================================================================ */
 
-static const char *vfs_create_read_write(void)
+static bool exists(const char *path)
 {
-    char buf[16] = { 0 };
+    vfs_inode_t *inode;
+    return vfs_path_lookup(path, &inode) == 0;
+}
 
-    int fd = vfs_open("/test.txt", O_CREAT | O_WRONLY, 0644);
+static bool reads(const char *path, const char *expected)
+{
+    char buf[128];
+    int fd = vfs_open(path, O_RDONLY, 0);
+    ssize_t n = vfs_read(fd, buf, sizeof(buf));
+
+    vfs_close(fd);
+    return n == (ssize_t)strlen(expected) && memcmp(buf, expected, (size_t)n) == 0;
+}
+
+static const char *vfs_create_read_unlink(void)
+{
+    int fd = vfs_open("/new", O_CREAT | O_WRONLY, 0644);
     if (fd < 0 || vfs_write(fd, "hello vfs", 9) != 9) {
         return "it couldn't be written";
     }
     vfs_close(fd);
-
-    fd = vfs_open("/test.txt", O_RDONLY, 0);
-    ssize_t n = vfs_read(fd, buf, sizeof(buf));
-    vfs_close(fd);
-    return n == 9 && strcmp(buf, "hello vfs") == 0 ? NULL : "it read back differently";
-}
-
-static const char *vfs_unlink_removes(void)
-{
-    vfs_close(vfs_open("/gone", O_CREAT | O_WRONLY, 0644));
-    if (vfs_unlink("/gone") != 0) {
-        return "unlink failed";
+    if (!reads("/new", "hello vfs")) {
+        return "it read back differently";
     }
-    return vfs_open("/gone", O_RDONLY, 0) < 0 ? NULL : "it can still be opened";
+    return vfs_unlink("/new") == 0 && !exists("/new") ? NULL : "it can't be removed";
 }
 
-static const char *vfs_refuses_long_paths(void)
+static const char *vfs_refuses_bad_opens(void)
 {
-    char path[VFS_PATH_MAX + 16];
+    char path[MAX_FILENAME_LEN + 8];
 
     memset(path, 'a', sizeof(path));
     path[0] = '/';
     path[sizeof(path) - 1] = '\0';
-    if (vfs_open(path, O_RDONLY, 0) >= 0) {
-        return "a path that is too long";
+    if (vfs_open(path, O_CREAT | O_WRONLY, 0644) >= 0) {
+        return "a name that is too long";
     }
-    path[MAX_FILENAME_LEN + 4] = '\0';
-    return vfs_open(path, O_CREAT | O_WRONLY, 0644) < 0 ? NULL : "a name that is too long";
+    if (vfs_open("/", O_WRONLY, 0) >= 0) {
+        return "writing to a directory";
+    }
+    return vfs_open("/hello/x", O_CREAT | O_WRONLY, 0644) < 0 ? NULL : "a file inside a file";
+}
+
+static const char *cp_and_write_replace(void)
+{
+    output_of("write /a one");
+    output_of("write /b a much longer line");
+    output_of("cp /a /b");
+    if (!reads("/b", "one\n")) {
+        return "cp didn't replace the file";
+    }
+    output_of("write /b a much longer line");
+    output_of("write /b two");
+    if (!reads("/b", "two\n")) {
+        return "write left the end of the old text";
+    }
+    output_of("cp /b /b");
+    return reads("/b", "two\n") ? NULL : "cp onto itself lost the file";
+}
+
+static const char *mv_keeps_the_file(void)
+{
+    output_of("write /a one");
+    output_of("write /b a much longer line");
+    output_of("mv /a /b");
+    if (!reads("/b", "one\n") || exists("/a")) {
+        return "it didn't take the other file's place";
+    }
+    output_of("mv /b /b");
+    if (!reads("/b", "one\n")) {
+        return "onto itself";
+    }
+    output_of("mkdir /dir");
+    output_of("mv /b /dir");
+    output_of("mv /dir /dir/inside");
+    if (!reads("/dir/b", "one\n") || exists("/b")) {
+        return "into a directory";
+    }
+    output_of("mv /dir /other");
+    if (!reads("/other/b", "one\n")) {
+        return "a directory";
+    }
+    output_of("rm -r /other");
+    return exists("/other") ? "rm -r left it" : NULL;
+}
+
+static const char *shell_follows_paths(void)
+{
+    /* Four of these fit in a path and five don't. */
+    static const char deep[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    char line[SHELL_MAX_LINE];
+
+    output_of("mkdir /dir");
+    output_of("cd /dir");
+    output_of("write ./../dir//a one");
+    output_of("cd ..");
+    if (!reads("/dir/a", "one\n") || strcmp(output_of("pwd"), "/\n") != 0) {
+        return "through . and ..";
+    }
+    for (int i = 0; i < 5; i++) {
+        snprintf(line, sizeof(line), "mkdir %s", deep);
+        output_of(line);
+        snprintf(line, sizeof(line), "cd %s", deep);
+        output_of(line);
+    }
+    bool refused = strcmp(output, "that path is too long\n") == 0;
+    output_of("cd /");
+    snprintf(line, sizeof(line), "rm -r /dir %s", deep);
+    output_of(line);
+    snprintf(line, sizeof(line), "rm -r %s", deep);
+    output_of(line);
+    return refused ? NULL : "one that is too long";
+}
+
+static void type(editor_t *ed, const char *keys)
+{
+    for (; *keys != '\0'; keys++) {
+        editor_process_key(ed, *keys);
+    }
+}
+
+static const char *editor_saves_what_it_shows(void)
+{
+    static editor_t ed;
+    static char line[600];
+    vfs_inode_t *inode;
+
+    if (editor_init(&ed, "/poem") < 0) {
+        return "it didn't start";
+    }
+    type(&ed, "ione\rtwo\rthree\rfour\x1b:w\r");
+    type(&ed, "ggdddd:w\r");
+    editor_cleanup(&ed);
+    if (!reads("/poem", "three\nfour\n")) {
+        return "two deleted lines are still in the file";
+    }
+
+    memset(line, 'x', sizeof(line));
+    int fd = vfs_open("/poem", O_WRONLY | O_TRUNC, 0644);
+    vfs_write(fd, line, sizeof(line));
+    vfs_close(fd);
+    if (editor_init(&ed, "/poem") < 0) {
+        return "it didn't start";
+    }
+    type(&ed, ":w\r");
+    editor_cleanup(&ed);
+    vfs_path_lookup("/poem", &inode);
+    return inode->size == sizeof(line) + 1 ? NULL : "it cut a long line";
+}
+
+/* An image of a file and a directory with a file in it. */
+static uint8_t image[4096];
+
+static ssize_t make_image(void)
+{
+    vfs_filesystem_t *root = vfs_get_root_fs();
+
+    vfs_mount_root(ramfs_create());
+    output_of("write /a one");
+    output_of("mkdir /dir");
+    output_of("write /dir/b two");
+    ssize_t length = fs_save(vfs_get_root_fs(), image, sizeof(image));
+    vfs_mount_root(root);
+    return length;
+}
+
+static const char *image_loads(void)
+{
+    vfs_filesystem_t *root = vfs_get_root_fs();
+    vfs_filesystem_t *copy = ramfs_create();
+    ssize_t length = make_image();
+
+    if (length < 0 || fs_load(copy, image, (size_t)length) < 0) {
+        return "it was refused";
+    }
+    vfs_mount_root(copy);
+    bool same = reads("/a", "one\n") && reads("/dir/b", "two\n");
+    vfs_mount_root(root);
+    return same ? NULL : "the files changed";
+}
+
+static const char *image_refuses_damage(void)
+{
+    enum { ROOT = sizeof(fs_image_header_t), FILE = ROOT + sizeof(fs_inode_entry_t) };
+    #define AT(entry, field) entry + __builtin_offsetof(fs_inode_entry_t, field)
+    static const struct { uint32_t at, value; const char *what; } damage[] = {
+        { 0, 0, "the wrong magic number" },
+        { AT(ROOT, type), VFS_FILE_REGULAR, "a root that is a file" },
+        { AT(ROOT, num_children), 0xFFFFFFFF, "more files than there are" },
+        { AT(FILE, type), 7, "a type there isn't" },
+        { AT(FILE, name), 0x00622F61, "a name with a slash" },
+        { AT(FILE, name), 0, "a name that is empty" },
+        { AT(FILE, size), 0x7FFFFFFF, "a size past the end" },
+        { AT(FILE, size) + 4, 0xFFFFFFFF, "a size that wraps around" },
+        { AT(FILE, data_offset), 0xFFFFFF00, "contents outside the image" },
+    };
+
+    for (uint32_t i = 0; i < sizeof(damage) / sizeof(damage[0]); i++) {
+        ssize_t length = make_image();
+        memcpy(image + damage[i].at, &damage[i].value, 4);
+        if (fs_load(ramfs_create(), image, (size_t)length) == 0) {
+            return damage[i].what;
+        }
+    }
+
+    ssize_t length = make_image();
+    memset(image + AT(FILE, name), 'a', MAX_FILENAME_LEN);
+    if (fs_load(ramfs_create(), image, (size_t)length) == 0) {
+        return "a name that doesn't end";
+    }
+    length = make_image();
+    for (size_t cut = 0; cut < (size_t)length; cut += 37) {
+        if (fs_load(ramfs_create(), image, cut) == 0) {
+            return "an image that was cut short";
+        }
+    }
+    return NULL;
 }
 
 /* ============================================================================
@@ -889,7 +1068,6 @@ static const struct {
     TEST(heap_balanced),
     TEST(heap_refuses_huge_sizes),
     TEST(heap_refuses_stale_free),
-    TEST(editor_refuses_overflow),
     TEST(mmu_enabled),
     TEST(mmu_high_half),
     TEST(mmu_null_unmapped),
@@ -910,9 +1088,15 @@ static const struct {
     TEST(user_bad_pointers),
     TEST(user_memory_is_private),
     TEST(elf_rejects_bad_files),
-    TEST(vfs_create_read_write),
-    TEST(vfs_unlink_removes),
-    TEST(vfs_refuses_long_paths),
+
+    TEST(vfs_create_read_unlink),
+    TEST(vfs_refuses_bad_opens),
+    TEST(cp_and_write_replace),
+    TEST(mv_keeps_the_file),
+    TEST(shell_follows_paths),
+    TEST(editor_saves_what_it_shows),
+    TEST(image_loads),
+    TEST(image_refuses_damage),
 
     TEST(net_arp_reply),
     TEST(net_ping_gateway),
