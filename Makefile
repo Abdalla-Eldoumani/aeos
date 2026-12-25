@@ -42,12 +42,9 @@ ifeq ($(DEBUG),1)
 CFLAGS += -DDEBUG_ENABLED
 endif
 
-# TEST=1 links the test runner in place of main.c.
+# TEST=1 runs the scenarios in test_runner.c where the shell would start.
 ifeq ($(TEST),1)
 CFLAGS += -DTEST_BUILD
-KERNEL_ENTRY_C = src/kernel/test_runner.c
-else
-KERNEL_ENTRY_C = src/kernel/main.c
 endif
 
 # Assembler flags
@@ -61,7 +58,7 @@ ASM_SOURCES = src/boot/boot.asm \
               src/boot/secondary.asm \
               src/interrupts/vectors.asm \
               src/proc/context.asm
-C_SOURCES   = $(KERNEL_ENTRY_C) \
+C_SOURCES   = src/kernel/main.c \
               src/kernel/kprintf.c \
               src/kernel/shell.c \
               src/kernel/editor.c \
@@ -112,6 +109,9 @@ C_SOURCES   = $(KERNEL_ENTRY_C) \
               src/apps/notes.c \
               src/apps/tetris.c \
               src/kernel/backtrace.c
+ifeq ($(TEST),1)
+C_SOURCES  += src/kernel/test_runner.c
+endif
 
 # Object files
 ASM_OBJECTS = $(patsubst src/%.asm,$(BUILD_DIR)/%.o,$(ASM_SOURCES))
@@ -120,7 +120,7 @@ ALL_OBJECTS = $(ASM_OBJECTS) $(C_OBJECTS)
 
 # User programs. Each is built with its own link script into a one-segment ELF at
 # 0x80000000 and embedded whole, so the kernel can write it into the ramfs.
-USER_PROGRAMS = hello
+USER_PROGRAMS = hello crash loop
 USER_OBJECTS  = $(USER_PROGRAMS:%=$(BUILD_DIR)/user/%_elf.o)
 ALL_OBJECTS  += $(USER_OBJECTS)
 
@@ -170,16 +170,15 @@ all: $(KERNEL_ELF)
 # ----------------------------------------------------------------------------
 
 $(KERNEL_ELF): $(ALL_OBJECTS) $(SYMBOLS_OBJ) $(LINES_OBJ)
-	@echo "Linking kernel (pass 2 - with symbol and line tables)..."
-	$(LD) $(LDFLAGS) $(ALL_OBJECTS) $(SYMBOLS_OBJ) $(LINES_OBJ) -o $@
-	@echo "Kernel linked successfully: $@"
+	@echo "Linking $@"
+	@$(LD) $(LDFLAGS) $(ALL_OBJECTS) $(SYMBOLS_OBJ) $(LINES_OBJ) -o $@
 
 $(KERNEL_STAGE1): $(ALL_OBJECTS) $(SYMBOLS_STUB_O) $(LINES_STUB_O)
-	@echo "Linking kernel (pass 1 - empty symbol and line tables)..."
-	$(LD) $(LDFLAGS) $(ALL_OBJECTS) $(SYMBOLS_STUB_O) $(LINES_STUB_O) -o $@
+	@echo "Linking once without the symbol and line tables"
+	@$(LD) $(LDFLAGS) $(ALL_OBJECTS) $(SYMBOLS_STUB_O) $(LINES_STUB_O) -o $@
 
 $(SYMBOLS_C): $(KERNEL_STAGE1) scripts/gen-symbols.sh
-	@echo "Generating symbol table from $<..."
+	@echo "Generating the symbol table"
 	@NM=$(CROSS_COMPILE)nm bash scripts/gen-symbols.sh $< $@
 
 $(SYMBOLS_STUB_C):
@@ -187,15 +186,13 @@ $(SYMBOLS_STUB_C):
 	@printf '/* Auto-generated stub used only for the stage-1 link. */\n#include <aeos/symbols.h>\nconst symbol_entry_t aeos_symbols[1] = { { 0, "" } };\nconst uint32_t aeos_symbols_count = 0u;\n' > $@
 
 $(SYMBOLS_OBJ): $(SYMBOLS_C)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	@$(CC) $(CFLAGS) -c $< -o $@
 
 $(SYMBOLS_STUB_O): $(SYMBOLS_STUB_C)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	@$(CC) $(CFLAGS) -c $< -o $@
 
 $(LINES_C): $(KERNEL_STAGE1) scripts/gen-lines.py
-	@echo "Generating line table from $<..."
+	@echo "Generating the line table"
 	@READELF=$(CROSS_COMPILE)readelf python3 scripts/gen-lines.py $< $@
 
 $(LINES_STUB_C):
@@ -203,39 +200,38 @@ $(LINES_STUB_C):
 	@printf '/* Auto-generated stub used only for the stage-1 link. */\n#include <aeos/lines.h>\nconst aeos_line_entry_t aeos_lines[1] = { {0,0,0} };\nconst uint32_t aeos_lines_count = 0u;\nconst char aeos_line_files[1] = {0};\n' > $@
 
 $(LINES_OBJ): $(LINES_C)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	@$(CC) $(CFLAGS) -c $< -o $@
 
 $(LINES_STUB_O): $(LINES_STUB_C)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	@$(CC) $(CFLAGS) -c $< -o $@
 
 # Assembly goes through m4 first.
 $(BUILD_DIR)/%.o: src/%.asm src/boot/macros.m4
-	@echo "Assembling $<..."
+	@echo "Assembling $<"
 	@mkdir -p $(dir $@)
-	$(M4) $< > $(BUILD_DIR)/$*.s
-	$(AS) $(ASFLAGS) $(BUILD_DIR)/$*.s -o $@
+	@$(M4) $< > $(BUILD_DIR)/$*.s
+	@$(AS) $(ASFLAGS) $(BUILD_DIR)/$*.s -o $@
 
 $(BUILD_DIR)/%.o: src/%.c
-	@echo "Compiling $<..."
+	@echo "Compiling $<"
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
+	@$(CC) $(CFLAGS) -c $< -o $@
 
 -include $(C_OBJECTS:.o=.d)
 
 # --build-id=none and the script's /DISCARD/ keep the image to one segment. gcc
 # would otherwise add a build-id note at 0x400000, outside the user window.
 $(BUILD_DIR)/user/%.elf: tests/user/%.S tests/user/user.ld
+	@echo "Building the user program $<"
 	@mkdir -p $(dir $@)
-	$(CC) -nostdlib -static -mgeneral-regs-only -ffreestanding \
+	@$(CC) -nostdlib -static -mgeneral-regs-only -ffreestanding \
 	    -Wl,-T,tests/user/user.ld -Wl,-z,max-page-size=0x1000 -Wl,--build-id=none \
 	    -o $@ $<
 
 # objcopy names the symbols after the path it is given, so it runs in the folder
 # to get _binary_hello_elf_start.
 $(BUILD_DIR)/user/%_elf.o: $(BUILD_DIR)/user/%.elf
-	cd $(dir $@) && $(OBJCOPY) -I binary -O elf64-littleaarch64 -B aarch64 \
+	@cd $(dir $@) && $(OBJCOPY) -I binary -O elf64-littleaarch64 -B aarch64 \
 	    $*.elf $*_elf.o
 
 .SECONDARY:
