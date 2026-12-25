@@ -225,7 +225,7 @@ void scheduler_exit(void)
     __builtin_unreachable();
 }
 
-void scheduler_tick(void)
+void scheduler_tick(uint32_t ticks)
 {
     process_t *self = scheduler.current;
     if (self == NULL) {
@@ -233,10 +233,8 @@ void scheduler_tick(void)
     }
 
     spin_lock(&scheduler_lock);
-    self->total_time++;
-    if (self->time_slice > 0) {
-        self->time_slice--;
-    }
+    self->total_time += ticks;
+    self->time_slice -= ticks < self->time_slice ? ticks : self->time_slice;
 
     /* A thread that wakes up goes first. It slept, so it has had less of the CPU
      * than the ones that never let go of it. */
