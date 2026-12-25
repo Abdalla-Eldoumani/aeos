@@ -1,116 +1,58 @@
 /* ============================================================================
  * AEOS - Abdalla's Educational Operating System
  * File: include/aeos/desktop.h
- * Description: Desktop environment interface
+ * Description: The icons, the taskbar and the start menu
  * ============================================================================ */
 
 #ifndef AEOS_DESKTOP_H
 #define AEOS_DESKTOP_H
 
 #include <aeos/types.h>
-#include <aeos/window.h>
 
-/* Desktop icon dimensions */
-#define ICON_WIDTH      48
-#define ICON_HEIGHT     48
-#define ICON_LABEL_HEIGHT 16
-#define ICON_SPACING    80
-#define ICON_MARGIN     20
-
-/* Taskbar dimensions */
 #define TASKBAR_HEIGHT  32
-#define TASKBAR_BUTTON_WIDTH 120
-#define START_BUTTON_WIDTH 60
 
-/* Maximum desktop icons */
-#define MAX_DESKTOP_ICONS 16
-
-/* Desktop icon structure */
-typedef struct {
-    char name[32];
-    int32_t x;
-    int32_t y;
-    bool selected;
-    void (*on_launch)(void);
-    uint32_t icon_color;  /* Primary color for simple icon */
-} desktop_icon_t;
+typedef enum {
+    ICON_TERMINAL,
+    ICON_FOLDER,
+    ICON_GEAR,
+    ICON_INFO,
+    ICON_KEYS,
+    ICON_GRAPH,
+    ICON_PAGE,
+    ICON_BLOCKS
+} icon_shape_t;
 
 /**
- * Initialize the desktop environment
+ * Add an app. It gets an icon and a row in the start menu, and both call launch.
  */
-void desktop_init(void);
+void desktop_add_icon(const char *name, icon_shape_t shape, uint32_t color, void (*launch)(void));
 
 /**
- * Draw the desktop background
- */
-void desktop_draw_background(void);
-
-/**
- * Draw desktop icons
- */
-void desktop_draw_icons(void);
-
-/**
- * Draw the taskbar
- */
-void desktop_draw_taskbar(void);
-
-/**
- * Full desktop paint (background + icons + taskbar)
- * This is the callback for window manager
+ * Draw what is behind the windows: the background and the icons.
  */
 void desktop_paint(void);
 
 /**
- * Handle desktop click (for icons)
- * @param x Screen X coordinate
- * @param y Screen Y coordinate
- * @param double_click True if double-click
+ * Draw what is in front of them: the taskbar and the menu. The row under the
+ * mouse is lit.
  */
-void desktop_handle_click(int32_t x, int32_t y, bool double_click);
+void desktop_paint_bars(int32_t mouse_x, int32_t mouse_y);
 
 /**
- * Add a desktop icon
- * @param name Icon label
- * @param icon_color Color for simple icon
- * @param on_launch Callback when icon is launched
- * @return Index of icon or -1 on error
+ * A click anywhere. Returns true if it was on the taskbar or the menu, so no
+ * window should get it.
  */
-int desktop_add_icon(const char *name, uint32_t icon_color, void (*on_launch)(void));
+bool desktop_click_bars(int32_t x, int32_t y);
 
 /**
- * Update taskbar (call when window list changes)
+ * A click where there is no window. The second one on an icon within half a
+ * second launches it.
  */
-void desktop_update_taskbar(void);
+void desktop_click(int32_t x, int32_t y);
 
 /**
- * Check if click is on taskbar
+ * Close the start menu. Returns whether it was open.
  */
-bool desktop_is_taskbar_click(int32_t y);
-
-/**
- * Handle taskbar click
- */
-void desktop_handle_taskbar_click(int32_t x, int32_t y);
-
-/**
- * Get taskbar height (for window positioning)
- */
-uint32_t desktop_get_taskbar_height(void);
-
-/**
- * Show/hide start menu
- */
-void desktop_toggle_start_menu(void);
-
-/**
- * Is start menu visible?
- */
-bool desktop_start_menu_visible(void);
-
-/**
- * Force the start menu closed. No-op if it's already hidden.
- */
-void desktop_dismiss_start_menu(void);
+bool desktop_close_menu(void);
 
 #endif /* AEOS_DESKTOP_H */
