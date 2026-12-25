@@ -518,6 +518,10 @@ int shell_readline(char *buf, int maxlen)
     char c;
 
     while (1) {
+        while (!uart_data_available()) {
+            net_poll();
+            __asm__ volatile("wfi");
+        }
         c = uart_getc();
 
         if (c == '\r' || c == '\n') {
