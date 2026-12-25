@@ -5,6 +5,7 @@
  * ============================================================================ */
 
 #include <aeos/uart.h>
+#include <aeos/scheduler.h>
 #include <aeos/types.h>
 
 /* Helper macros for MMIO register access */
@@ -85,81 +86,54 @@ void uart_putc(char c)
     }
 }
 
-/**
- * Send a null-terminated string to the UART
- */
-void uart_puts(const char *s)
-{
-    if (s == NULL) {
-        return;
-    }
+/* What has been typed and not read yet. The hardware holds 16 characters, which
+ * is not enough for a line pasted while a program runs. */
+static char rx_buf[256];
+static uint32_t rx_head;
+static uint32_t rx_count;
 
-    while (*s) {
-        uart_putc(*s++);
+static void rx_fill(void)
+{
+    while (rx_count < sizeof(rx_buf) &&
+           (MMIO_READ(UART_REG(UART_FR)) & UART_FR_RXFE) == 0) {
+        rx_buf[(rx_head + rx_count) % sizeof(rx_buf)] = (char)MMIO_READ(UART_REG(UART_DR));
+        rx_count++;
     }
 }
 
-/**
- * Receive a single character from the UART
- * Blocks until a character is available
- */
-char uart_getc(void)
+static char rx_take(void)
 {
-    /* Wait until receive FIFO is not empty */
-    while (MMIO_READ(UART_REG(UART_FR)) & UART_FR_RXFE) {
-        /* Busy wait */
-    }
-
-    /* Read character from data register */
-    return (char)MMIO_READ(UART_REG(UART_DR));
+    char c = rx_buf[rx_head];
+    rx_head = (rx_head + 1) % sizeof(rx_buf);
+    rx_count--;
+    return c;
 }
 
-/**
- * Check if data is available to read from the UART
- * Non-blocking check of the receive FIFO status
- */
 bool uart_data_available(void)
 {
-    /* Return true if receive FIFO is not empty */
-    return (MMIO_READ(UART_REG(UART_FR)) & UART_FR_RXFE) == 0;
+    rx_fill();
+    return rx_count > 0;
 }
 
-/**
- * Write a buffer of data to the UART
- * Returns the number of bytes written (always equals len for polling mode)
- */
-size_t uart_write(const char *buf, size_t len)
+char uart_getc(void)
 {
-    size_t i;
-
-    if (buf == NULL) {
-        return 0;
+    while (!uart_data_available()) {
+        sleep_ms(10);
     }
-
-    for (i = 0; i < len; i++) {
-        uart_putc(buf[i]);
-    }
-
-    return len;
+    return rx_take();
 }
 
-/**
- * Read data from the UART into a buffer
- * Blocks until requested number of bytes are read
- */
-size_t uart_read(char *buf, size_t len)
+bool uart_take_ctrl_c(void)
 {
-    size_t i;
-
-    if (buf == NULL) {
-        return 0;
+    rx_fill();
+    for (uint32_t i = 0; i < rx_count; i++) {
+        if (rx_buf[(rx_head + i) % sizeof(rx_buf)] == CTRL_C) {
+            while (rx_take() != CTRL_C) {
+            }
+            return true;
+        }
     }
-
-    for (i = 0; i < len; i++) {
-        buf[i] = uart_getc();
-    }
-
-    return len;
+    return false;
 }
 
 /* ============================================================================
