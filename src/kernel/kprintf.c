@@ -23,8 +23,10 @@ static spinlock_t kprintf_ring_lock = SPINLOCK_INIT;
 
 void kprintf_putc(char c)
 {
-    if (kprintf_output_hook) {
-        kprintf_output_hook(c);
+    kprintf_hook_fn hook = kprintf_output_hook;  /* another thread may clear it */
+
+    if (hook != NULL) {
+        hook(c);
     } else {
         uart_putc(c);
     }
