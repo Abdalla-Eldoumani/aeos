@@ -5,530 +5,262 @@
  * ============================================================================ */
 
 #include <aeos/apps/filemanager.h>
+#include <aeos/heap.h>
+#include <aeos/notify.h>
+#include <aeos/ramfs.h>
+#include <aeos/string.h>
+#include <aeos/theme.h>
+#include <aeos/vfs.h>
 #include <aeos/window.h>
 #include <aeos/wm.h>
-#include <aeos/framebuffer.h>
-#include <aeos/vfs.h>
-#include <aeos/heap.h>
-#include <aeos/string.h>
-#include <aeos/kprintf.h>
-#include <aeos/notify.h>
-#include <aeos/theme.h>
 
-/* Colors */
-#define FM_BG_COLOR         THEME_SURFACE_1
-#define FM_PATH_BG          THEME_SURFACE_2
-#define FM_ENTRY_BG         THEME_SURFACE_1
-#define FM_ENTRY_SELECTED   THEME_SURFACE_3
-#define FM_FOLDER_COLOR     THEME_ACCENT
-#define FM_FILE_COLOR       THEME_TEXT_PRIMARY
-#define FM_BORDER_COLOR     THEME_BORDER_SUBTLE
+#define WIDTH       400
+#define HEIGHT      320
+#define PAD         8
+#define BAR_HEIGHT  24
+#define LIST_Y      (BAR_HEIGHT + 4)
+#define ROW_HEIGHT  20
+#define LINE_HEIGHT 12
+#define LIST_ROWS   ((HEIGHT - WINDOW_TITLE_HEIGHT - WINDOW_BORDER_WIDTH - LIST_Y) / ROW_HEIGHT)
+#define VIEW_LINES  ((HEIGHT - WINDOW_TITLE_HEIGHT - WINDOW_BORDER_WIDTH - LIST_Y) / LINE_HEIGHT)
+#define VIEW_COLS   ((WIDTH - 2 * WINDOW_BORDER_WIDTH - 2 * PAD) / 8)
 
-/* Layout */
-#define FM_PATH_HEIGHT      24
-#define FM_ENTRY_HEIGHT     20
-#define FM_ICON_WIDTH       16
-#define FM_PADDING          8
+typedef struct {
+    char path[MAX_PATH_LEN];
+    vfs_dirent_t entries[RAMFS_MAX_FILES + 1];  /* one more for ".." */
+    int count;
+    int selected;               /* -1 for none */
+    int scroll;
 
-/* Forward declarations */
-static void filemanager_paint(window_t *win);
-static void filemanager_key(window_t *win, key_event_t *key);
-static void filemanager_mouse(window_t *win, mouse_event_t *mouse);
-static void filemanager_close(window_t *win);
+    /* A file that is open for reading takes the place of the list. */
+    bool viewing;
+    char file_name[MAX_FILENAME_LEN];
+    char text[2048];
+    int text_length;
+    int text_scroll;
+} filemanager_t;
 
-/**
- * Create file manager
- */
-filemanager_t *filemanager_create(void)
+/* ============================================================================
+ * Going places
+ * ============================================================================ */
+
+static void list_directory(filemanager_t *fm)
 {
-    filemanager_t *fm;
+    fm->count = 0;
+    fm->selected = -1;
+    fm->scroll = 0;
 
-    fm = (filemanager_t *)kmalloc(sizeof(filemanager_t));
-    if (!fm) {
-        klog_error("Failed to allocate file manager");
-        return NULL;
+    if (strcmp(fm->path, "/") != 0) {
+        fm->entries[fm->count++] = (vfs_dirent_t){ .type = VFS_FILE_DIRECTORY, .name = ".." };
     }
-
-    memset(fm, 0, sizeof(filemanager_t));
-
-    /* Create window */
-    fm->window = window_create("Files", 150, 80, 400, 320,
-                                WINDOW_FLAG_VISIBLE);
-    if (!fm->window) {
-        kfree(fm);
-        return NULL;
-    }
-
-    /* Set callbacks */
-    fm->window->on_paint = filemanager_paint;
-    fm->window->on_key = filemanager_key;
-    fm->window->on_mouse = filemanager_mouse;
-    fm->window->on_close = filemanager_close;
-    fm->window->user_data = fm;
-
-    /* Initialize state */
-    strcpy(fm->current_path, "/");
-    fm->selected_index = -1;
-    fm->scroll_offset = 0;
-    fm->visible_entries = (fm->window->client_height - FM_PATH_HEIGHT - FM_PADDING) /
-                          FM_ENTRY_HEIGHT;
-
-    /* Register and load contents */
-    wm_register_window(fm->window);
-    filemanager_refresh(fm);
-
-    klog_debug("File manager created");
-
-    return fm;
-}
-
-/**
- * Destroy file manager
- */
-void filemanager_destroy(filemanager_t *fm)
-{
-    if (!fm) {
-        return;
-    }
-
-    kfree(fm);
-}
-
-/**
- * Refresh file list
- */
-void filemanager_refresh(filemanager_t *fm)
-{
-    int dir_fd;
-    vfs_dirent_t dirent;
-    uint32_t index = 0;
-
-    if (!fm) {
-        return;
-    }
-
-    fm->entry_count = 0;
-
-    /* Add parent directory entry if not root */
-    if (strcmp(fm->current_path, "/") != 0) {
-        strcpy(fm->entries[index].name, "..");
-        fm->entries[index].is_directory = true;
-        fm->entries[index].size = 0;
-        index++;
-    }
-
-    /* Open directory */
-    dir_fd = vfs_open(fm->current_path, O_RDONLY, 0);
-    if (dir_fd < 0) {
-        klog_error("Failed to open %s", fm->current_path);
-        notify_error("Cannot open directory");
-        fm->entry_count = index;
-        return;
-    }
-
-    /* Read entries */
-    while (vfs_readdir(dir_fd, &dirent) == 0 && index < 64) {
-        /* Skip . and .. from VFS (we add our own ..) */
-        if (strcmp(dirent.name, ".") == 0 || strcmp(dirent.name, "..") == 0) {
-            continue;
-        }
-
-        strncpy(fm->entries[index].name, dirent.name, 63);
-        fm->entries[index].name[63] = '\0';
-
-        /* Use dirent info directly */
-        fm->entries[index].is_directory = (dirent.type == VFS_FILE_DIRECTORY);
-        fm->entries[index].size = (uint32_t)dirent.size;
-
-        index++;
-    }
-
-    vfs_close(dir_fd);
-    fm->entry_count = index;
-
-    window_invalidate(fm->window);
-}
-
-/**
- * Navigate to directory
- */
-void filemanager_navigate(filemanager_t *fm, const char *path)
-{
-    int dir_fd;
-
-    if (!fm || !path) {
-        return;
-    }
-
-    /* Try to open the path */
-    dir_fd = vfs_open(path, O_RDONLY, 0);
-    if (dir_fd >= 0) {
-        vfs_close(dir_fd);
-        strncpy(fm->current_path, path, 255);
-        fm->current_path[255] = '\0';
-        fm->selected_index = -1;
-        fm->scroll_offset = 0;
-        filemanager_refresh(fm);
-    }
-}
-
-/**
- * Draw a folder icon
- */
-static void draw_folder_icon(window_t *win, int32_t x, int32_t y)
-{
-    window_fill_rect(win, x, y + 2, 14, 10, FM_FOLDER_COLOR);
-    window_fill_rect(win, x, y, 6, 3, FM_FOLDER_COLOR);
-}
-
-/**
- * Draw a file icon
- */
-static void draw_file_icon(window_t *win, int32_t x, int32_t y)
-{
-    window_fill_rect(win, x + 2, y, 10, 14, FM_FILE_COLOR);
-    window_fill_rect(win, x + 8, y, 4, 4, FM_BG_COLOR);  /* Corner fold */
-    window_draw_line(win, x + 8, y, x + 12, y + 4, FM_FILE_COLOR);
-}
-
-/**
- * Open a file for viewing
- */
-static void filemanager_view_file(filemanager_t *fm, const char *name)
-{
-    char filepath[256];
-    int fd;
-    ssize_t bytes_read;
-
-    /* Build full path */
-    if (strcmp(fm->current_path, "/") == 0) {
-        snprintf(filepath, sizeof(filepath), "/%s", name);
-    } else {
-        snprintf(filepath, sizeof(filepath), "%s/%s", fm->current_path, name);
-    }
-
-    fd = vfs_open(filepath, O_RDONLY, 0);
+    int fd = vfs_open(fm->path, O_RDONLY, 0);
     if (fd < 0) {
+        notify_error("Cannot open directory");
+        return;
+    }
+    while (fm->count <= RAMFS_MAX_FILES && vfs_readdir(fd, &fm->entries[fm->count]) == 0) {
+        fm->count++;
+    }
+    vfs_close(fd);
+}
+
+static void go_up(filemanager_t *fm)
+{
+    char *slash = strrchr(fm->path, '/');
+    slash[slash == fm->path ? 1 : 0] = '\0';
+    list_directory(fm);
+}
+
+static void view_file(filemanager_t *fm, const char *path, const char *name)
+{
+    int fd = vfs_open(path, O_RDONLY, 0);
+    ssize_t length = vfs_read(fd, fm->text, sizeof(fm->text));
+
+    vfs_close(fd);
+    if (length < 0) {
         notify_error("Cannot open file");
         return;
     }
-
-    bytes_read = vfs_read(fd, fm->view_content, sizeof(fm->view_content) - 1);
-    vfs_close(fd);
-
-    if (bytes_read < 0) bytes_read = 0;
-    fm->view_content[bytes_read] = '\0';
-    fm->view_content_len = (uint32_t)bytes_read;
-
-    strncpy(fm->view_filename, name, sizeof(fm->view_filename) - 1);
-    fm->view_filename[sizeof(fm->view_filename) - 1] = '\0';
-    fm->viewing_file = true;
-    fm->view_scroll = 0;
-
-    window_invalidate(fm->window);
+    fm->text_length = (int)length;
+    fm->text_scroll = 0;
+    strcpy(fm->file_name, name);
+    fm->viewing = true;
 }
 
-/**
- * Draw file viewer content
- */
-static void filemanager_paint_viewer(window_t *win, filemanager_t *fm)
+static void open_selected(filemanager_t *fm)
 {
-    int32_t y;
-    uint32_t line_num = 0;
-    char line_buf[128];
-    uint32_t line_pos = 0;
-    uint32_t i;
+    char path[MAX_PATH_LEN + MAX_FILENAME_LEN];
 
-    /* Clear background */
-    window_clear(win, FM_BG_COLOR);
+    if (fm->selected < 0) {
+        return;
+    }
+    const vfs_dirent_t *entry = &fm->entries[fm->selected];
+    if (strcmp(entry->name, "..") == 0) {
+        go_up(fm);
+        return;
+    }
 
-    /* Draw header bar */
-    window_fill_rect(win, 0, 0, win->client_width, FM_PATH_HEIGHT, FM_PATH_BG);
-    window_puts(win, FM_PADDING, 8, fm->view_filename, THEME_TEXT_PRIMARY, FM_PATH_BG);
-    window_puts(win, win->client_width - 88, 8, "[Bksp]", THEME_TEXT_SECONDARY, FM_PATH_BG);
-
-    /* Draw separator */
-    window_fill_rect(win, 0, FM_PATH_HEIGHT, win->client_width, 1, FM_BORDER_COLOR);
-
-    /* Draw file content line by line */
-    y = FM_PATH_HEIGHT + 4;
-
-    for (i = 0; i <= fm->view_content_len; i++) {
-        char c = (i < fm->view_content_len) ? fm->view_content[i] : '\n';
-
-        if (c == '\n' || c == '\r' || line_pos >= sizeof(line_buf) - 1) {
-            line_buf[line_pos] = '\0';
-
-            if (line_num >= fm->view_scroll) {
-                if (y + 10 > (int32_t)win->client_height) break;
-                window_puts(win, FM_PADDING, y + 2, line_buf, FM_FILE_COLOR, FM_BG_COLOR);
-                y += 12;
-            }
-
-            line_num++;
-            line_pos = 0;
-
-            /* Skip \r\n pair */
-            if (c == '\r' && i + 1 < fm->view_content_len && fm->view_content[i + 1] == '\n') {
-                i++;
-            }
-        } else {
-            line_buf[line_pos++] = c;
-        }
+    snprintf(path, sizeof(path), "%s%s%s", fm->path,
+             strcmp(fm->path, "/") == 0 ? "" : "/", entry->name);
+    if (entry->type == VFS_FILE_REGULAR) {
+        view_file(fm, path, entry->name);
+    } else if (strlen(path) < sizeof(fm->path)) {
+        strcpy(fm->path, path);
+        list_directory(fm);
     }
 }
 
-/**
- * Draw file manager content
- */
+/* ============================================================================
+ * Drawing
+ * ============================================================================ */
+
+static void draw_bar(window_t *win, const char *text, const char *hint)
+{
+    window_fill_rect(win, 0, 0, win->client_width, BAR_HEIGHT, THEME_SURFACE_2);
+    window_fill_rect(win, 0, BAR_HEIGHT, win->client_width, 1, THEME_BORDER_SUBTLE);
+    window_puts(win, PAD, 8, text, THEME_TEXT_PRIMARY, THEME_SURFACE_2);
+    window_puts(win, win->client_width - PAD - (int32_t)strlen(hint) * 8, 8, hint,
+                THEME_TEXT_SECONDARY, THEME_SURFACE_2);
+}
+
+/* Lines longer than the window go on in the next one. */
+static void draw_text(window_t *win, const filemanager_t *fm)
+{
+    int line = -fm->text_scroll;
+    int col = 0;
+
+    for (int i = 0; i < fm->text_length && line < VIEW_LINES; i++) {
+        char c[2] = { fm->text[i], '\0' };
+        if (c[0] == '\n' || col == VIEW_COLS) {
+            line++;
+            col = 0;
+        }
+        if (c[0] == '\n') {
+            continue;
+        }
+        if (line >= 0) {
+            window_puts(win, PAD + col * 8, LIST_Y + 2 + line * LINE_HEIGHT, c,
+                        THEME_TEXT_PRIMARY, THEME_SURFACE_1);
+        }
+        col++;
+    }
+}
+
+static void draw_entry(window_t *win, int32_t y, const vfs_dirent_t *entry, bool selected)
+{
+    uint32_t bg = selected ? THEME_SURFACE_3 : THEME_SURFACE_1;
+    char size[16];
+
+    window_fill_rect(win, PAD - 2, y, win->client_width - 2 * PAD + 4, ROW_HEIGHT - 2, bg);
+    if (entry->type == VFS_FILE_DIRECTORY) {
+        window_fill_rect(win, PAD, y + 4, 14, 10, THEME_ACCENT);
+        window_fill_rect(win, PAD, y + 2, 6, 3, THEME_ACCENT);
+        window_puts(win, PAD + 20, y + 5, entry->name, THEME_ACCENT, bg);
+        return;
+    }
+
+    window_fill_rect(win, PAD + 2, y + 2, 7, 14, THEME_TEXT_PRIMARY);
+    window_fill_rect(win, PAD + 9, y + 5, 3, 11, THEME_TEXT_PRIMARY);
+    window_puts(win, PAD + 20, y + 5, entry->name, THEME_TEXT_PRIMARY, bg);
+    if (entry->size < 1024) {
+        snprintf(size, sizeof(size), "%llu B", entry->size);
+    } else {
+        snprintf(size, sizeof(size), "%llu KB", (entry->size + 512) / 1024);
+    }
+    window_puts(win, win->client_width - PAD - 4 - (int32_t)strlen(size) * 8, y + 5, size,
+                THEME_TEXT_SECONDARY, bg);
+}
+
 static void filemanager_paint(window_t *win)
 {
-    filemanager_t *fm = (filemanager_t *)win->user_data;
-    int32_t y;
-    uint32_t i;
+    const filemanager_t *fm = win->user_data;
 
-    if (!fm) {
+    window_clear(win, THEME_SURFACE_1);
+    if (fm->viewing) {
+        draw_text(win, fm);
+        draw_bar(win, fm->file_name, fm->text_length < (int)sizeof(fm->text) ?
+                 "Backspace goes back" : "Only the first 2 KB");
         return;
     }
-
-    /* File viewer mode */
-    if (fm->viewing_file) {
-        filemanager_paint_viewer(win, fm);
-        return;
+    for (int i = 0; i < LIST_ROWS && fm->scroll + i < fm->count; i++) {
+        draw_entry(win, LIST_Y + i * ROW_HEIGHT, &fm->entries[fm->scroll + i],
+                   fm->scroll + i == fm->selected);
     }
-
-    /* Clear background */
-    window_clear(win, FM_BG_COLOR);
-
-    /* Draw path bar */
-    window_fill_rect(win, 0, 0, win->client_width, FM_PATH_HEIGHT, FM_PATH_BG);
-    window_puts(win, FM_PADDING, 8, fm->current_path, THEME_TEXT_PRIMARY, FM_PATH_BG);
-
-    /* Draw separator */
-    window_fill_rect(win, 0, FM_PATH_HEIGHT, win->client_width, 1, FM_BORDER_COLOR);
-
-    /* Draw file entries */
-    y = FM_PATH_HEIGHT + 4;
-
-    for (i = fm->scroll_offset; i < fm->entry_count && y < (int32_t)(win->client_height - FM_ENTRY_HEIGHT); i++) {
-        file_entry_t *entry = &fm->entries[i];
-        uint32_t bg = (int32_t)i == fm->selected_index ? FM_ENTRY_SELECTED : FM_ENTRY_BG;
-        uint32_t text_color = entry->is_directory ? FM_FOLDER_COLOR : FM_FILE_COLOR;
-
-        /* Entry background */
-        window_fill_rect(win, FM_PADDING - 2, y, win->client_width - FM_PADDING * 2 + 4,
-                         FM_ENTRY_HEIGHT - 2, bg);
-
-        /* Icon */
-        if (entry->is_directory) {
-            draw_folder_icon(win, FM_PADDING, y + 2);
-        } else {
-            draw_file_icon(win, FM_PADDING, y + 1);
-        }
-
-        /* Name */
-        window_puts(win, FM_PADDING + FM_ICON_WIDTH + 4, y + 6, entry->name,
-                    text_color, bg);
-
-        /* Size (for files) */
-        if (!entry->is_directory && entry->size > 0) {
-            char size_str[16];
-            if (entry->size >= 1024) {
-                snprintf(size_str, sizeof(size_str), "%uKB", entry->size / 1024);
-            } else {
-                snprintf(size_str, sizeof(size_str), "%uB", entry->size);
-            }
-            window_puts(win, win->client_width - 60, y + 6, size_str,
-                        THEME_TEXT_SECONDARY, bg);
-        }
-
-        y += FM_ENTRY_HEIGHT;
-    }
+    draw_bar(win, fm->path, "");
 }
 
-/**
- * Handle key input
- */
+/* ============================================================================
+ * Keys and clicks
+ * ============================================================================ */
+
 static void filemanager_key(window_t *win, key_event_t *key)
 {
-    filemanager_t *fm = (filemanager_t *)win->user_data;
+    filemanager_t *fm = win->user_data;
 
-    if (!fm) {
-        return;
-    }
-
-    /* File viewer mode: Backspace exits, Up/Down scrolls */
-    if (fm->viewing_file) {
-        switch (key->keycode) {
-            case KEY_BACKSPACE:
-            case KEY_ESCAPE:
-                fm->viewing_file = false;
-                break;
-            case KEY_UP:
-                if (fm->view_scroll > 0) fm->view_scroll--;
-                break;
-            case KEY_DOWN:
-                fm->view_scroll++;
-                break;
-            default:
-                break;
+    if (fm->viewing) {
+        if (key->keycode == KEY_BACKSPACE || key->keycode == KEY_ESCAPE) {
+            fm->viewing = false;
+        } else if (key->keycode == KEY_UP && fm->text_scroll > 0) {
+            fm->text_scroll--;
+        } else if (key->keycode == KEY_DOWN) {
+            fm->text_scroll++;
         }
-        window_invalidate(win);
         return;
     }
 
-    switch (key->keycode) {
-        case KEY_UP:
-            if (fm->selected_index > 0) {
-                fm->selected_index--;
-                if ((uint32_t)fm->selected_index < fm->scroll_offset) {
-                    fm->scroll_offset = fm->selected_index;
-                }
-            }
-            break;
-
-        case KEY_DOWN:
-            if (fm->selected_index < (int32_t)fm->entry_count - 1) {
-                fm->selected_index++;
-                if ((uint32_t)fm->selected_index >= fm->scroll_offset + fm->visible_entries) {
-                    fm->scroll_offset = fm->selected_index - fm->visible_entries + 1;
-                }
-            }
-            break;
-
-        case KEY_ENTER:
-            if (fm->selected_index >= 0 && fm->selected_index < (int32_t)fm->entry_count) {
-                file_entry_t *entry = &fm->entries[fm->selected_index];
-                if (entry->is_directory) {
-                    char new_path[256];
-                    if (strcmp(entry->name, "..") == 0) {
-                        /* Go to parent */
-                        strncpy(new_path, fm->current_path, 255);
-                        char *last_slash = strrchr(new_path, '/');
-                        if (last_slash && last_slash != new_path) {
-                            *last_slash = '\0';
-                        } else {
-                            strcpy(new_path, "/");
-                        }
-                    } else {
-                        if (strcmp(fm->current_path, "/") == 0) {
-                            snprintf(new_path, sizeof(new_path), "/%s", entry->name);
-                        } else {
-                            snprintf(new_path, sizeof(new_path), "%s/%s",
-                                     fm->current_path, entry->name);
-                        }
-                    }
-                    filemanager_navigate(fm, new_path);
-                } else {
-                    /* View file contents */
-                    filemanager_view_file(fm, entry->name);
-                }
-            }
-            break;
-
-        case KEY_BACKSPACE:
-            /* Go to parent directory */
-            if (strcmp(fm->current_path, "/") != 0) {
-                char new_path[256];
-                strncpy(new_path, fm->current_path, 255);
-                char *last_slash = strrchr(new_path, '/');
-                if (last_slash && last_slash != new_path) {
-                    *last_slash = '\0';
-                } else {
-                    strcpy(new_path, "/");
-                }
-                filemanager_navigate(fm, new_path);
-            }
-            break;
-
-        default:
-            break;
+    if (key->keycode == KEY_UP && fm->selected > 0) {
+        fm->selected--;
+    } else if (key->keycode == KEY_DOWN && fm->selected < fm->count - 1) {
+        fm->selected++;
+    } else if (key->keycode == KEY_ENTER) {
+        open_selected(fm);
+    } else if (key->keycode == KEY_BACKSPACE && strcmp(fm->path, "/") != 0) {
+        go_up(fm);
     }
 
-    window_invalidate(win);
+    /* Keep the selected row in the window. */
+    if (fm->selected >= 0 && fm->selected < fm->scroll) {
+        fm->scroll = fm->selected;
+    } else if (fm->selected >= fm->scroll + LIST_ROWS) {
+        fm->scroll = fm->selected - LIST_ROWS + 1;
+    }
 }
 
-/**
- * Handle mouse input
- */
+/* One click selects and the next one opens. */
 static void filemanager_mouse(window_t *win, mouse_event_t *mouse)
 {
-    filemanager_t *fm = (filemanager_t *)win->user_data;
-    int32_t clicked_index;
+    filemanager_t *fm = win->user_data;
 
-    if (!fm) {
+    if (fm->viewing || mouse->y < LIST_Y) {
         return;
     }
-
-    /* In file viewer mode, clicking does nothing special */
-    if (fm->viewing_file) {
-        window_invalidate(win);
-        return;
+    int clicked = fm->scroll + (mouse->y - LIST_Y) / ROW_HEIGHT;
+    if (clicked >= fm->count) {
+        fm->selected = -1;
+    } else if (clicked == fm->selected) {
+        open_selected(fm);
+    } else {
+        fm->selected = clicked;
     }
-
-    /* Calculate clicked entry */
-    if (mouse->y > FM_PATH_HEIGHT + 4) {
-        clicked_index = fm->scroll_offset + (mouse->y - FM_PATH_HEIGHT - 4) / FM_ENTRY_HEIGHT;
-        /* BUG-20 trace: which row the click resolved to vs the current
-         * selection. If clicked_index is not the row the user aimed at, the
-         * mouse position is wrong (relative-cursor desync), not the redraw. */
-        klog_debug("fm_mouse: local-y=%d clicked_index=%d sel=%d entries=%u",
-                   mouse->y, clicked_index, fm->selected_index, fm->entry_count);
-        if (clicked_index >= 0 && clicked_index < (int32_t)fm->entry_count) {
-            if (fm->selected_index == clicked_index) {
-                /* Double click simulation - navigate/view if same entry */
-                file_entry_t *entry = &fm->entries[clicked_index];
-                if (entry->is_directory) {
-                    char new_path[256];
-                    if (strcmp(entry->name, "..") == 0) {
-                        strncpy(new_path, fm->current_path, 255);
-                        char *last_slash = strrchr(new_path, '/');
-                        if (last_slash && last_slash != new_path) {
-                            *last_slash = '\0';
-                        } else {
-                            strcpy(new_path, "/");
-                        }
-                    } else {
-                        if (strcmp(fm->current_path, "/") == 0) {
-                            snprintf(new_path, sizeof(new_path), "/%s", entry->name);
-                        } else {
-                            snprintf(new_path, sizeof(new_path), "%s/%s",
-                                     fm->current_path, entry->name);
-                        }
-                    }
-                    filemanager_navigate(fm, new_path);
-                } else {
-                    /* View file contents */
-                    filemanager_view_file(fm, entry->name);
-                }
-            } else {
-                fm->selected_index = clicked_index;
-            }
-        }
-    }
-
-    window_invalidate(win);
 }
 
-/**
- * Handle close
- */
-static void filemanager_close(window_t *win)
+window_t *filemanager_create(void)
 {
-    filemanager_t *fm = (filemanager_t *)win->user_data;
-
-    /* Null callbacks before destroy so any in-flight event finds NULL */
-    win->on_paint = NULL;
-    win->on_key = NULL;
-    win->on_mouse = NULL;
-    win->on_close = NULL;
-
-    wm_unregister_window(win);
-    window_destroy(win);
-
-    if (fm) {
+    filemanager_t *fm = kcalloc(1, sizeof(*fm));
+    window_t *win = fm != NULL ? window_create("Files", 150, 80, WIDTH, HEIGHT) : NULL;
+    if (win == NULL) {
         kfree(fm);
+        return NULL;
     }
+    strcpy(fm->path, "/");
+    list_directory(fm);
+
+    win->user_data = fm;
+    win->on_paint = filemanager_paint;
+    win->on_key = filemanager_key;
+    win->on_mouse = filemanager_mouse;
+    wm_register_window(win);
+    return win;
 }
 
 /* ============================================================================
