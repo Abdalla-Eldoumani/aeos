@@ -1,13 +1,8 @@
 /* ============================================================================
  * AEOS - Abdalla's Educational Operating System
  * File: src/apps/tetris.c
- * Description: Tetris. The board is 10x20 cells of 16 px each; the window is
- *              sized so a side panel fits next to it for score/level/lines/
- *              high score plus a NEXT preview. Gravity is wall-clock driven
- *              from inside on_paint, the same trick sysmon uses, with
- *              wm_request_redraw() at the end of every frame to keep the WM
- *              ticking without blocking input. High score persists to
- *              /tetris_high.bin via the VFS.
+ * Description: Tetris. Drawing a frame is also what makes the piece fall, when
+ *              enough time has passed. The high score is in /tetris_high.bin.
  * ============================================================================ */
 
 #include <aeos/apps/tetris.h>
@@ -18,8 +13,35 @@
 #include <aeos/heap.h>
 #include <aeos/string.h>
 #include <aeos/vfs.h>
-#include <aeos/kprintf.h>
 #include <aeos/theme.h>
+
+#define TETRIS_COLS    10
+#define TETRIS_ROWS    20
+#define TETRIS_CELL_PX 16
+
+typedef struct tetris {
+    /* What has landed: 0 is empty, and 1 to 7 is the shape + 1. The falling
+     * piece is not in it. */
+    uint8_t  board[TETRIS_ROWS][TETRIS_COLS];
+
+    uint8_t  piece_type;     /* 0..6 */
+    uint8_t  piece_rot;      /* 0..3 */
+    int8_t   piece_x;        /* where the top left of its 4x4 square is */
+    int8_t   piece_y;
+    uint8_t  next_type;
+
+    uint32_t score;
+    uint32_t lines_cleared;
+    uint32_t level;
+    uint32_t high_score;
+
+    bool     game_over;
+    bool     paused;
+
+    uint64_t last_drop_ms;
+    uint32_t drop_interval_ms;
+    uint64_t rng_state;
+} tetris_t;
 
 /* ----- Layout ---------------------------------------------------------- */
 #define TET_PAD          8
@@ -73,8 +95,7 @@ static const uint32_t TET_LINE_POINTS[5] = { 0, 100, 300, 500, 800 };
 /* ----- PRNG ------------------------------------------------------------ */
 static uint32_t tet_rand(tetris_t *t)
 {
-    /* xorshift64*. Seeded from uptime ms; falls back to a non-zero
-     * constant if uptime is somehow zero so the state never goes dead. */
+    /* xorshift64*, which needs a state that isn't 0 */
     uint64_t x = t->rng_state;
     x ^= x >> 12;
     x ^= x << 25;
@@ -102,7 +123,7 @@ static bool tet_can_place(const tetris_t *t,
             int by = y + r;
             if (bx < 0 || bx >= TETRIS_COLS) return false;
             if (by >= TETRIS_ROWS)            return false;
-            /* by < 0 is fine — pieces spawn partly above the board. */
+            /* Pieces start partly above the board. */
             if (by >= 0 && t->board[by][bx]) return false;
         }
     }
@@ -159,18 +180,9 @@ static void tet_spawn_piece(tetris_t *t)
     }
 }
 
-/* ----- High-score persistence -----------------------------------------
- *
- * On-disk format for /tetris_high.bin:
- *   uint32_t magic    (TET_HIGH_MAGIC, "AETT" little-endian)
- *   uint32_t version  (TET_HIGH_VERSION)
- *   uint32_t score    (the actual value)
- *   uint32_t checksum (magic ^ version ^ score)
- *
- * Total: 16 bytes. Anything else (truncated file, mismatched magic, wrong
- * version, bad checksum) is treated as "no saved score" and we return 0.
- * That way a corrupted file just means the player starts with no high
- * score, never garbage on the side panel. */
+/* ----- High score ------------------------------------------------------ */
+
+/* A file that isn't exactly this counts as no high score. */
 #define TET_HIGH_MAGIC   0x54544541u  /* 'AETT' little-endian */
 #define TET_HIGH_VERSION 1u
 
@@ -190,13 +202,9 @@ static uint32_t tet_load_high_score(void)
     ssize_t n = vfs_read(fd, &rec, sizeof(rec));
     vfs_close(fd);
 
-    if (n != (ssize_t)sizeof(rec)) {
-        return 0;
-    }
-    if (rec.magic != TET_HIGH_MAGIC || rec.version != TET_HIGH_VERSION) {
-        return 0;
-    }
-    if ((rec.magic ^ rec.version ^ rec.score) != rec.checksum) {
+    if (n != (ssize_t)sizeof(rec) || rec.magic != TET_HIGH_MAGIC ||
+        rec.version != TET_HIGH_VERSION ||
+        (rec.magic ^ rec.version ^ rec.score) != rec.checksum) {
         return 0;
     }
     return rec.score;
@@ -268,46 +276,26 @@ static void tet_reset(tetris_t *t)
 /* ----- Rendering ------------------------------------------------------- */
 static void tet_draw_cell(window_t *win, int x, int y, uint32_t color)
 {
-    /* Solid centre + dark outline so blocks read as discrete tiles even at
-     * 16 px. The outline doubles as the grid line. */
     window_fill_rect(win, x, y, TETRIS_CELL_PX, TETRIS_CELL_PX, color);
     window_draw_rect(win, x, y, TETRIS_CELL_PX, TETRIS_CELL_PX, 0xFF000000);
 }
 
-/* Print a uint into a tiny buffer. The 8x16 font here doesn't get a proper
- * snprintf "%u" path because the lib snprintf doesn't take ll-modifiers and
- * we want this to stay deterministic. Returns chars written. */
-static int tet_format_u32(uint32_t v, char *buf, int max)
+/* A label with a number under it. Returns where the next one goes. */
+static int32_t draw_number(window_t *win, int32_t x, int32_t y,
+                           const char *label, uint32_t value, uint32_t color)
 {
-    char tmp[12];
-    int  n = 0;
+    char buf[16];
 
-    if (max <= 0) return 0;
-    if (v == 0) {
-        if (max > 1) buf[n++] = '0';
-        buf[n] = '\0';
-        return n;
-    }
-    int t = 0;
-    while (v > 0 && t < (int)sizeof(tmp)) {
-        tmp[t++] = (char)('0' + (int)(v % 10u));
-        v /= 10u;
-    }
-    while (t > 0 && n < max - 1) {
-        buf[n++] = tmp[--t];
-    }
-    buf[n] = '\0';
-    return n;
+    snprintf(buf, sizeof(buf), "%u", value);
+    window_puts(win, x, y, label, THEME_TEXT_SECONDARY, THEME_SURFACE_1);
+    window_puts_large(win, x, y + 10, buf, color, THEME_SURFACE_1);
+    return y + 32;
 }
 
 static void tetris_paint(window_t *win)
 {
-    tetris_t *t = (tetris_t *)win->user_data;
-    if (t == NULL) return;
+    tetris_t *t = win->user_data;
 
-    /* Drive gravity from inside paint. wm_request_redraw at the end of the
-     * function keeps the WM scheduler ticking even when no input arrives;
-     * the actual drop logic is gated by elapsed wall-clock ms. */
     if (!t->game_over && !t->paused) {
         uint64_t now = timer_get_uptime_ms();
         if (now - t->last_drop_ms >= t->drop_interval_ms) {
@@ -360,33 +348,12 @@ static void tetris_paint(window_t *win)
     /* Info panel. */
     int ix = bx + TET_BOARD_PX_W + 2 + TET_PAD;
     int iy = by + 2;
-    char buf[16];
 
-    window_puts(win, ix, iy, "SCORE", THEME_TEXT_SECONDARY, THEME_SURFACE_1);
-    iy += 10;
-    tet_format_u32(t->score, buf, sizeof(buf));
-    window_puts_large(win, ix, iy, buf, THEME_ACCENT, THEME_SURFACE_1);
-    iy += 22;
+    iy = draw_number(win, ix, iy, "SCORE", t->score, THEME_ACCENT);
+    iy = draw_number(win, ix, iy, "LEVEL", t->level, THEME_SUCCESS);
+    iy = draw_number(win, ix, iy, "LINES", t->lines_cleared, THEME_TEXT_PRIMARY);
+    iy = draw_number(win, ix, iy, "HIGH", t->high_score, THEME_WARNING);
 
-    window_puts(win, ix, iy, "LEVEL", THEME_TEXT_SECONDARY, THEME_SURFACE_1);
-    iy += 10;
-    tet_format_u32(t->level, buf, sizeof(buf));
-    window_puts_large(win, ix, iy, buf, THEME_SUCCESS, THEME_SURFACE_1);
-    iy += 22;
-
-    window_puts(win, ix, iy, "LINES", THEME_TEXT_SECONDARY, THEME_SURFACE_1);
-    iy += 10;
-    tet_format_u32(t->lines_cleared, buf, sizeof(buf));
-    window_puts_large(win, ix, iy, buf, THEME_TEXT_PRIMARY, THEME_SURFACE_1);
-    iy += 22;
-
-    window_puts(win, ix, iy, "HIGH",  THEME_TEXT_SECONDARY, THEME_SURFACE_1);
-    iy += 10;
-    tet_format_u32(t->high_score, buf, sizeof(buf));
-    window_puts_large(win, ix, iy, buf, THEME_WARNING, THEME_SURFACE_1);
-    iy += 22;
-
-    /* NEXT preview, half-size cells so a 4x4 piece fits in the side panel. */
     window_puts(win, ix, iy, "NEXT", THEME_TEXT_SECONDARY, THEME_SURFACE_1);
     iy += 10;
     int nb = TETRIS_CELL_PX / 2;
@@ -411,21 +378,16 @@ static void tetris_paint(window_t *win)
     } else if (t->paused) {
         window_puts(win, ix, iy, "PAUSED", THEME_WARNING, THEME_SURFACE_1);
     }
-
-    /* Keep the redraw loop alive so gravity ticks even with no input. */
-    wm_request_redraw();
 }
 
 /* ----- Input ----------------------------------------------------------- */
 static void tetris_key(window_t *win, key_event_t *key)
 {
-    tetris_t *t = (tetris_t *)win->user_data;
-    if (t == NULL || key == NULL) return;
+    tetris_t *t = win->user_data;
 
     if (t->game_over) {
         if (key->ascii == 'r' || key->ascii == 'R') {
             tet_reset(t);
-            window_invalidate(win);
         }
         return;
     }
@@ -437,7 +399,6 @@ static void tetris_key(window_t *win, key_event_t *key)
              * full interval, not the leftover from before pause. */
             t->last_drop_ms = timer_get_uptime_ms();
         }
-        window_invalidate(win);
         return;
     }
 
@@ -448,14 +409,12 @@ static void tetris_key(window_t *win, key_event_t *key)
         if (tet_can_place(t, t->piece_type, t->piece_rot,
                           t->piece_x - 1, t->piece_y)) {
             t->piece_x--;
-            window_invalidate(win);
         }
         break;
     case KEY_RIGHT:
         if (tet_can_place(t, t->piece_type, t->piece_rot,
                           t->piece_x + 1, t->piece_y)) {
             t->piece_x++;
-            window_invalidate(win);
         }
         break;
     case KEY_DOWN:
@@ -466,7 +425,6 @@ static void tetris_key(window_t *win, key_event_t *key)
             t->piece_y++;
             t->score++;
             t->last_drop_ms = timer_get_uptime_ms();
-            window_invalidate(win);
         }
         break;
     case KEY_UP: {
@@ -474,7 +432,6 @@ static void tetris_key(window_t *win, key_event_t *key)
         if (tet_can_place(t, t->piece_type, new_rot,
                           t->piece_x, t->piece_y)) {
             t->piece_rot = new_rot;
-            window_invalidate(win);
         }
         break;
     }
@@ -489,7 +446,6 @@ static void tetris_key(window_t *win, key_event_t *key)
         }
         t->score += (uint32_t)(rows * 2);
         tet_drop_one(t);   /* triggers lock + clear + spawn */
-        window_invalidate(win);
         break;
     }
     default:
@@ -500,68 +456,34 @@ static void tetris_key(window_t *win, key_event_t *key)
 /* ----- Lifecycle ------------------------------------------------------- */
 static void tetris_close(window_t *win)
 {
-    tetris_t *t = (tetris_t *)win->user_data;
-    if (t == NULL) return;
+    const tetris_t *t = win->user_data;
 
-    /* Persist the high score on close. We do NOT save during normal play
-     * to keep VFS writes off the hot path; the in-memory high_score is
-     * already kept up to date by tet_drop_one. */
     if (t->high_score > 0) {
         tet_save_high_score(t->high_score);
     }
-
-    win->on_paint = NULL;
-    win->on_key   = NULL;
-    win->on_mouse = NULL;
-    win->on_close = NULL;
-
-    wm_unregister_window(win);
-    window_destroy(win);
-    kfree(t);
 }
 
-tetris_t *tetris_create(void)
+window_t *tetris_create(void)
 {
-    tetris_t *t = (tetris_t *)kmalloc(sizeof(*t));
-    if (t == NULL) return NULL;
-    memset(t, 0, sizeof(*t));
-
-    t->window = window_create("Tetris", 80, 40,
-                              TET_CLIENT_W + 2 * WINDOW_BORDER_WIDTH,
-                              TET_CLIENT_H + WINDOW_TITLE_HEIGHT + WINDOW_BORDER_WIDTH,
-                              WINDOW_FLAG_VISIBLE | WINDOW_FLAG_DECORATED);
-    if (t->window == NULL) {
+    tetris_t *t = kcalloc(1, sizeof(*t));
+    window_t *win = t == NULL ? NULL :
+        window_create("Tetris", 80, 40, TET_CLIENT_W + 2 * WINDOW_BORDER_WIDTH,
+                      TET_CLIENT_H + WINDOW_TITLE_HEIGHT + WINDOW_BORDER_WIDTH);
+    if (win == NULL) {
         kfree(t);
         return NULL;
     }
 
-    t->window->user_data = t;
-    t->window->on_paint  = tetris_paint;
-    t->window->on_key    = tetris_key;
-    t->window->on_close  = tetris_close;
+    t->rng_state = timer_get_uptime_ms() * 0x9E3779B97F4A7C15ULL | 1;
+    t->high_score = tet_load_high_score();
+    tet_reset(t);
 
-    /* Seed the PRNG. CNTVCT-derived ms is a small but real source of
-     * variation between runs; we OR in a constant so a zero clock still
-     * gives a non-zero state. */
-    t->rng_state = (timer_get_uptime_ms() * 0x9E3779B97F4A7C15ULL) | 1ULL;
-
-    t->level             = 1;
-    t->drop_interval_ms  = TET_INITIAL_DROP_MS;
-    t->next_type         = (uint8_t)(tet_rand(t) % 7);
-    t->high_score        = tet_load_high_score();
-
-    tet_spawn_piece(t);
-    t->last_drop_ms = timer_get_uptime_ms();
-
-    wm_register_window(t->window);
-    return t;
-}
-
-void tetris_destroy(tetris_t *t)
-{
-    if (t != NULL && t->window != NULL) {
-        tetris_close(t->window);
-    }
+    win->user_data = t;
+    win->on_paint = tetris_paint;
+    win->on_key = tetris_key;
+    win->on_close = tetris_close;
+    wm_register_window(win);
+    return win;
 }
 
 /* ============================================================================
