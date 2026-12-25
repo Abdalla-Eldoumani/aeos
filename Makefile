@@ -13,9 +13,16 @@ OBJCOPY = $(CROSS_COMPILE)objcopy
 OBJDUMP = $(CROSS_COMPILE)objdump
 M4      = m4
 
-# Directories
-SRC_DIR     = src
-BUILD_DIR   = build
+# Each configuration has its own objects, so switching between them never links
+# a mix.
+ifeq ($(TEST),1)
+CONFIG = test$(if $(filter 1,$(DEBUG)),-debug)
+else ifeq ($(DEBUG),1)
+CONFIG = debug
+else
+CONFIG = release
+endif
+BUILD_DIR   = build/$(CONFIG)
 INCLUDE_DIR = include
 
 # Compiler flags
@@ -27,16 +34,15 @@ CFLAGS += -mcpu=cortex-a57 -march=armv8-a
 # at EL1, so any vectorized integer code (e.g. paired uint64_t increments) traps.
 CFLAGS += -mgeneral-regs-only
 CFLAGS += -O2 -g
+CFLAGS += -MMD -MP
 CFLAGS += -I$(INCLUDE_DIR)
 
-# Debug mode (use DEBUG=1 make run to enable debug messages)
+# DEBUG=1 prints klog_debug lines.
 ifeq ($(DEBUG),1)
 CFLAGS += -DDEBUG_ENABLED
 endif
 
-# TEST mode: link the in-kernel test runner (src/kernel/test_runner.c) as the
-# kernel_main entry point instead of the normal main.c, so `make test` boots
-# straight into the scenarios and exits via semihosting.
+# TEST=1 links the test runner in place of main.c.
 ifeq ($(TEST),1)
 CFLAGS += -DTEST_BUILD
 KERNEL_ENTRY_C = src/kernel/test_runner.c
@@ -112,17 +118,11 @@ ASM_OBJECTS = $(patsubst src/%.asm,$(BUILD_DIR)/%.o,$(ASM_SOURCES))
 C_OBJECTS   = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(C_SOURCES))
 ALL_OBJECTS = $(ASM_OBJECTS) $(C_OBJECTS)
 
-# EL0 test payload (tests/user/hello.S). Built with its own link script into a
-# single-PT_LOAD ET_EXEC ELF at VA 0x80000000, then wrapped by objcopy into a
-# linkable object exporting _binary_hello_elf_start/_end/_size. The object is
-# appended to ALL_OBJECTS so both kernel link passes resolve those symbols; the
-# ELF loader parses these embedded ELF bytes. See the rules below the
-# compile rules for the build-id/flat-binary pitfalls.
-USER_TEST_SRC = tests/user/hello.S
-USER_TEST_LD  = tests/user/user.ld
-USER_TEST_ELF = $(BUILD_DIR)/hello.elf
-USER_TEST_OBJ = $(BUILD_DIR)/hello_elf.o
-ALL_OBJECTS  += $(USER_TEST_OBJ)
+# User programs. Each is built with its own link script into a one-segment ELF at
+# 0x80000000 and embedded whole, so the kernel can write it into the ramfs.
+USER_PROGRAMS = hello
+USER_OBJECTS  = $(USER_PROGRAMS:%=$(BUILD_DIR)/user/%_elf.o)
+ALL_OBJECTS  += $(USER_OBJECTS)
 
 # Generated symbol table for the in-kernel backtrace. See the "Symbol table
 # two-pass build" comment near the link rules.
@@ -140,30 +140,11 @@ LINES_STUB_C    = $(BUILD_DIR)/kernel/line_data_stub.c
 LINES_OBJ       = $(BUILD_DIR)/kernel/line_data.o
 LINES_STUB_O    = $(BUILD_DIR)/kernel/line_data_stub.o
 
-# Output files
-KERNEL_ELF = kernel.elf
-KERNEL_BIN = kernel.bin
-KERNEL_IMG = kernel.img
+KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 
-# Phony targets
-.PHONY: all clean run run-gui debug dump directories test
+.PHONY: all clean run run-gui debug test boot-test dump help
 
-# Default target
-all: directories $(KERNEL_ELF) $(KERNEL_BIN)
-
-# Create build directories
-directories:
-	@mkdir -p $(BUILD_DIR)/boot
-	@mkdir -p $(BUILD_DIR)/kernel
-	@mkdir -p $(BUILD_DIR)/drivers
-	@mkdir -p $(BUILD_DIR)/mm
-	@mkdir -p $(BUILD_DIR)/interrupts
-	@mkdir -p $(BUILD_DIR)/proc
-	@mkdir -p $(BUILD_DIR)/syscall
-	@mkdir -p $(BUILD_DIR)/fs
-	@mkdir -p $(BUILD_DIR)/net
-	@mkdir -p $(BUILD_DIR)/lib
-	@mkdir -p $(BUILD_DIR)/apps
+all: $(KERNEL_ELF)
 
 # ----------------------------------------------------------------------------
 # Symbol table two-pass build
@@ -185,7 +166,7 @@ directories:
 #
 # The addr->file:line table (line_data.c, scripts/gen-lines.py) rides the same
 # two-pass for the same reason: it is also a .rodata table generated from
-# kernel-stage1.elf, so its ~137 KB does not move a function address either.
+# kernel-stage1.elf, so it does not move a function address either.
 # ----------------------------------------------------------------------------
 
 $(KERNEL_ELF): $(ALL_OBJECTS) $(SYMBOLS_OBJ) $(LINES_OBJ)
@@ -199,7 +180,7 @@ $(KERNEL_STAGE1): $(ALL_OBJECTS) $(SYMBOLS_STUB_O) $(LINES_STUB_O)
 
 $(SYMBOLS_C): $(KERNEL_STAGE1) scripts/gen-symbols.sh
 	@echo "Generating symbol table from $<..."
-	@bash scripts/gen-symbols.sh $< $@
+	@NM=$(CROSS_COMPILE)nm bash scripts/gen-symbols.sh $< $@
 
 $(SYMBOLS_STUB_C):
 	@mkdir -p $(dir $@)
@@ -215,7 +196,7 @@ $(SYMBOLS_STUB_O): $(SYMBOLS_STUB_C)
 
 $(LINES_C): $(KERNEL_STAGE1) scripts/gen-lines.py
 	@echo "Generating line table from $<..."
-	@python3 scripts/gen-lines.py $< $@
+	@READELF=$(CROSS_COMPILE)readelf python3 scripts/gen-lines.py $< $@
 
 $(LINES_STUB_C):
 	@mkdir -p $(dir $@)
@@ -229,168 +210,96 @@ $(LINES_STUB_O): $(LINES_STUB_C)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# Create raw binary
-$(KERNEL_BIN): $(KERNEL_ELF)
-	@echo "Creating raw binary..."
-	$(OBJCOPY) -O binary $< $@
-
-# Compile assembly files (with m4 preprocessing)
-$(BUILD_DIR)/%.o: src/%.asm
+# Assembly goes through m4 first.
+$(BUILD_DIR)/%.o: src/%.asm src/boot/macros.m4
 	@echo "Assembling $<..."
 	@mkdir -p $(dir $@)
 	$(M4) $< > $(BUILD_DIR)/$*.s
 	$(AS) $(ASFLAGS) $(BUILD_DIR)/$*.s -o $@
 
-# Compile C files
 $(BUILD_DIR)/%.o: src/%.c
 	@echo "Compiling $<..."
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# Build the EL0 test payload as a single-PT_LOAD ET_EXEC ELF at VA 0x80000000.
-# The custom link script + --build-id=none + /DISCARD/ *(.note*) collapses the
-# image to one in-window LOAD; without them gcc emits a build-id note LOAD at
-# 0x400000 (outside the user window). Not a pattern rule: it uses its own link
-# recipe, not the kernel CFLAGS/LDFLAGS.
-$(USER_TEST_ELF): $(USER_TEST_SRC) $(USER_TEST_LD)
-	@echo "Building EL0 test payload $@..."
-	@mkdir -p $(BUILD_DIR)
+-include $(C_OBJECTS:.o=.d)
+
+# --build-id=none and the script's /DISCARD/ keep the image to one segment. gcc
+# would otherwise add a build-id note at 0x400000, outside the user window.
+$(BUILD_DIR)/user/%.elf: tests/user/%.S tests/user/user.ld
+	@mkdir -p $(dir $@)
 	$(CC) -nostdlib -static -mgeneral-regs-only -ffreestanding \
-	    -Wl,-T,$(USER_TEST_LD) -Wl,-z,max-page-size=0x1000 -Wl,--build-id=none \
-	    -o $@ $(USER_TEST_SRC)
+	    -Wl,-T,tests/user/user.ld -Wl,-z,max-page-size=0x1000 -Wl,--build-id=none \
+	    -o $@ $<
 
-# Wrap the ELF bytes into a linkable object. NEVER objcopy -O binary this
-# high-VA program (it zero-fills 0..0x80000000 into a 2.1 GB file); -I binary
-# -O elf64-littleaarch64 embeds the real ELF. cd into $(BUILD_DIR) first so the
-# input is the bare name hello.elf and the exported symbol is
-# _binary_hello_elf_start, not a path-mangled _binary_build_hello_elf_start.
-$(USER_TEST_OBJ): $(USER_TEST_ELF)
-	@echo "Embedding $< as $@..."
-	cd $(BUILD_DIR) && $(OBJCOPY) -I binary -O elf64-littleaarch64 -B aarch64 \
-	    hello.elf hello_elf.o
+# objcopy names the symbols after the path it is given, so it runs in the folder
+# to get _binary_hello_elf_start.
+$(BUILD_DIR)/user/%_elf.o: $(BUILD_DIR)/user/%.elf
+	cd $(dir $@) && $(OBJCOPY) -I binary -O elf64-littleaarch64 -B aarch64 \
+	    $*.elf $*_elf.o
 
-# Clean build artifacts
+.SECONDARY:
+
 clean:
-	@echo "Cleaning build artifacts..."
-	rm -rf $(BUILD_DIR)
-	rm -f $(KERNEL_ELF) $(KERNEL_BIN) $(KERNEL_IMG)
-	@echo "Clean complete"
-
-# Run in QEMU (text mode with semihosting for persistence)
-run: all
-	@echo "Starting QEMU (text mode with semihosting)..."
-	@echo "Filesystem will be saved to 'aeos_fs.img' on host when you run 'save' command"
-	qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
-		-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
-		-nographic -kernel $(KERNEL_ELF) \
-		-semihosting-config enable=on,target=native
-
-# virtio-net device (the FEAT-05 target). slirp gives the guest
-# 10.0.2.15 and a gateway 10.0.2.2 that answers ARP and ICMP echo. The same flags
-# go on the test: line so the ICMP round-trip scenario has a NIC.
-
-# Run with graphics (using VirtIO GPU MMIO device)
-run-gui: all
-	@echo "Starting QEMU with graphics window..."
-	@echo "Graphics will appear in a separate window"
-	@echo "The tablet is absolute, so the guest cursor tracks the host pointer directly"
-	qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
-		-device virtio-gpu-device \
-		-device virtio-keyboard-device \
-		-device virtio-tablet-device \
-		-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
-		-serial stdio \
-		-semihosting-config enable=on,target=native \
-		-rtc base=localtime \
-		-kernel $(KERNEL_ELF)
-
-# base=localtime feeds the PL031 RTC the host's local wall-clock time (the host
-# timezone is the user's location and handles DST), so the taskbar clock shows
-# local time, not UTC. There is no IP/GPS geolocation on a bare-metal kernel;
-# the host clock is the automatic source.
-
-# Run with GDB debugging
-debug: all
-	@echo "Starting QEMU with GDB server..."
-	@echo "Connect with: aarch64-linux-gnu-gdb kernel.elf -ex 'target remote :1234'"
-	qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
-		-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
-		-nographic -kernel $(KERNEL_ELF) -S -s
+	rm -rf build
 
 # ----------------------------------------------------------------------------
-# Test runner
+# Running it
+# ----------------------------------------------------------------------------
+
+QEMU ?= qemu-system-aarch64
+
+# slirp gives the guest 10.0.2.15 and answers on 10.0.2.2. Semihosting is what
+# lets `save` write a file next to you. The clock follows the host's timezone.
+QEMU_FLAGS = -M virt -cpu cortex-a57 -m 256M -smp 4 \
+             -netdev user,id=net0 -device virtio-net-device,netdev=net0 \
+             -semihosting-config enable=on,target=native -rtc base=localtime
+QEMU_GUI   = -device virtio-gpu-device -device virtio-keyboard-device \
+             -device virtio-tablet-device -serial stdio
+
+run: all
+	$(QEMU) $(QEMU_FLAGS) -nographic -kernel $(KERNEL_ELF)
+
+run-gui: all
+	$(QEMU) $(QEMU_FLAGS) $(QEMU_GUI) -kernel $(KERNEL_ELF)
+
+debug: all
+	@echo "Waiting for gdb: aarch64-linux-gnu-gdb $(KERNEL_ELF) -ex 'target remote :1234'"
+	$(QEMU) $(QEMU_FLAGS) -nographic -kernel $(KERNEL_ELF) -S -s
+
+# ----------------------------------------------------------------------------
+# Tests
 #
-# `make test` rebuilds the kernel with TEST=1 (which links src/kernel/test_runner.c
-# instead of main.c), boots it under QEMU with semihosting, captures stdout
-# to build/test.log, and greps the test runner's "TEST RESULTS: P PASSED, F
-# FAILED" line. Exit code is 0 only when the runner reports zero failures.
-#
-# The greps that read build/test.log use grep -a (treat as text). An EL0 program
-# the runner execs (e.g. the embedded ELF in test_elf_load_run) can write ANY
-# byte to the UART - the embedded hello binary writes "hello, EL0!\n\0\0", whose
-# trailing NULs land in the log - and without -a GNU grep switches to binary mode
-# and prints nothing to stdout, leaving PASS/FAIL empty so the gate misreports a
-# green suite as a failure. -a keeps the ASCII verdict/PASS lines parseable.
+# The test kernel runs its scenarios and exits through semihosting. A hang is a
+# failure too: the 30 second limit kills QEMU before the RESULTS line is written.
+# It runs in its own folder because the scenarios save files on the host. grep -a
+# because a user program can print any byte.
 # ----------------------------------------------------------------------------
 test:
-	@echo "Building test kernel..."
-	@$(MAKE) --no-print-directory clean >/dev/null
-	@$(MAKE) --no-print-directory TEST=1 >/dev/null
-	@mkdir -p $(BUILD_DIR)
-	@echo "Running test kernel under QEMU..."
-	@timeout 30 qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
-		-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
-		-nographic -kernel $(KERNEL_ELF) \
-		-semihosting-config enable=on,target=native \
-		> $(BUILD_DIR)/test.log 2>&1 || true
-	@echo "----- test output -----"
-	@cat $(BUILD_DIR)/test.log
-	@echo "----- summary -----"
-	@if grep -aq 'TEST RESULTS:' $(BUILD_DIR)/test.log; then \
-		PASS=$$(grep -aoE '[0-9]+ PASSED' $(BUILD_DIR)/test.log | grep -oE '[0-9]+'); \
-		FAIL=$$(grep -aoE '[0-9]+ FAILED' $(BUILD_DIR)/test.log | grep -oE '[0-9]+'); \
-		echo "Passed: $$PASS"; \
-		echo "Failed: $$FAIL"; \
-		if [ "$$FAIL" = "0" ]; then \
-			echo "OK"; exit 0; \
-		else \
-			echo "FAIL"; exit 1; \
-		fi; \
-	else \
-		echo "Test runner did not finish (no TEST RESULTS line)"; \
-		exit 1; \
-	fi
+	@$(MAKE) --no-print-directory TEST=1 boot-test
 
-# Disassemble kernel
+boot-test: $(KERNEL_ELF)
+	@cd $(BUILD_DIR) && timeout 30 $(QEMU) $(QEMU_FLAGS) -nographic -kernel kernel.elf \
+		> test.log 2>&1 < /dev/null; cat test.log
+	@if ! grep -aq 'TEST RESULTS:' $(BUILD_DIR)/test.log; then \
+		echo "The test kernel stopped before the end"; exit 1; fi
+	@grep -aq 'TEST RESULTS: [1-9][0-9]* PASSED, 0 FAILED' $(BUILD_DIR)/test.log
+
 dump: $(KERNEL_ELF)
-	@echo "Disassembling kernel..."
-	$(OBJDUMP) -d $(KERNEL_ELF) > kernel.asm
-	@echo "Disassembly saved to kernel.asm"
+	$(OBJDUMP) -d $(KERNEL_ELF) > $(BUILD_DIR)/kernel.asm
+	@echo "Wrote $(BUILD_DIR)/kernel.asm"
 
-# Display help
 help:
-	@echo "AEOS Build System"
+	@echo "make           build $(KERNEL_ELF)"
+	@echo "make run-gui   boot to the desktop in a window"
+	@echo "make run       boot to the shell in this terminal (Ctrl+A X quits QEMU)"
+	@echo "make test      build the test kernel and run its scenarios"
+	@echo "make debug     boot and wait for gdb on port 1234"
+	@echo "make dump      disassemble the kernel"
+	@echo "make clean     delete build/"
 	@echo ""
-	@echo "Build Targets:"
-	@echo "  all      - Build kernel (default)"
-	@echo "  clean    - Remove build artifacts"
-	@echo "  dump     - Disassemble kernel to kernel.asm"
-	@echo ""
-	@echo "Run Targets:"
-	@echo "  run      - Text mode"
-	@echo "  run-gui  - The desktop in a window"
-	@echo "  debug    - Text mode with a GDB server"
-	@echo "  test     - The test kernel"
-	@echo ""
-	@echo "Filesystem Persistence:"
-	@echo "  The 'save' command saves the filesystem to 'aeos_fs.img' on host"
-	@echo "  Next boot will automatically load 'aeos_fs.img' if it exists"
-	@echo ""
-	@echo "Configuration:"
-	@echo "  CROSS_COMPILE - Toolchain prefix (default: aarch64-linux-gnu-)"
-	@echo ""
-	@echo "Examples:"
-	@echo "  make run-gui"
+	@echo "DEBUG=1 prints the debug log. CROSS_COMPILE sets the toolchain prefix"
+	@echo "(it is $(CROSS_COMPILE) now)."
 
 # ============================================================================
 # End of Makefile
