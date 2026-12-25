@@ -10,7 +10,6 @@
 #include <aeos/string.h>
 #include <aeos/heap.h>
 #include <aeos/vfs.h>
-#include <aeos/timer.h>
 #include <aeos/notify.h>
 
 /* ============================================================================
@@ -20,18 +19,13 @@
 #define KEY_ESCAPE      27
 #define KEY_ENTER       '\r'
 #define KEY_BACKSPACE   127
-#define KEY_TAB         '\t'
-
-#define KEY_UP          1000
-#define KEY_DOWN        1001
-#define KEY_RIGHT       1002
-#define KEY_LEFT        1003
-#define KEY_HOME        1004
-#define KEY_END         1005
-#define KEY_PAGE_UP     1006
-#define KEY_PAGE_DOWN   1007
-#define KEY_DELETE      1008
-#define KEY_INSERT      1009
+#define KEY_UP          UART_KEY_UP
+#define KEY_DOWN        UART_KEY_DOWN
+#define KEY_RIGHT       UART_KEY_RIGHT
+#define KEY_LEFT        UART_KEY_LEFT
+#define KEY_HOME        UART_KEY_HOME
+#define KEY_END         UART_KEY_END
+#define KEY_DELETE      UART_KEY_DELETE
 
 /* ============================================================================
  * ANSI Escape Codes for Terminal Control
@@ -47,7 +41,7 @@
 #define ESC_BOLD            "\x1b[1m"
 #define ESC_DIM             "\x1b[2m"
 
-/* Tab display width (matches insert mode behavior) */
+/* Tab display width (insert mode uses the same) */
 #define TAB_WIDTH           4
 
 /* Move cursor to row, col (1-based) */
@@ -245,80 +239,6 @@ static int editor_delete_line(editor_t *ed, int pos)
     }
 
     return 0;
-}
-
-/* ============================================================================
- * Input Handling
- * ============================================================================ */
-
-/* The byte after an Escape that turned out to be the next key */
-static int next_key = -1;
-
-/**
- * Read a key with escape sequence handling
- */
-int editor_read_key(void)
-{
-    char c = next_key >= 0 ? (char)next_key : uart_getc();
-    next_key = -1;
-
-    /* Handle escape sequences */
-    if (c == '\x1b') {
-        /* Wait a bit for more characters */
-        timer_delay_ms(20);
-
-        if (!uart_data_available()) {
-            return KEY_ESCAPE;
-        }
-
-        char seq[3];
-        seq[0] = uart_getc();
-
-        if (seq[0] == '[') {
-            if (!uart_data_available()) {
-                return KEY_ESCAPE;
-            }
-
-            seq[1] = uart_getc();
-
-            /* Arrow keys and simple sequences */
-            switch (seq[1]) {
-                case 'A': return KEY_UP;
-                case 'B': return KEY_DOWN;
-                case 'C': return KEY_RIGHT;
-                case 'D': return KEY_LEFT;
-                case 'H': return KEY_HOME;
-                case 'F': return KEY_END;
-            }
-
-            /* Extended sequences: ESC [ n ~ */
-            if (seq[1] >= '0' && seq[1] <= '9') {
-                if (uart_data_available()) {
-                    seq[2] = uart_getc();
-                    if (seq[2] == '~') {
-                        switch (seq[1]) {
-                            case '1': return KEY_HOME;
-                            case '3': return KEY_DELETE;
-                            case '4': return KEY_END;
-                            case '5': return KEY_PAGE_UP;
-                            case '6': return KEY_PAGE_DOWN;
-                        }
-                    }
-                }
-            }
-            return KEY_ESCAPE;
-        }
-
-        next_key = seq[0];
-        return KEY_ESCAPE;
-    }
-
-    /* Handle backspace (both DEL and BS) */
-    if (c == 127 || c == 8) {
-        return KEY_BACKSPACE;
-    }
-
-    return c;
 }
 
 /* ============================================================================
@@ -1434,8 +1354,8 @@ void editor_run(const char *filename)
         if (!uart_data_available()) {
             editor_refresh_screen(&ed);
         }
-        key = editor_read_key();
-        editor_process_key(&ed, key);
+        key = uart_read_key();
+        editor_process_key(&ed, key == '\b' ? KEY_BACKSPACE : key);
     }
 
     /* Clean up */
