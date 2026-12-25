@@ -1,316 +1,79 @@
-# AEOS Architecture
+# How AEOS fits together
 
-This document is the one-page mental model of how AEOS boots and how data moves
-through it. Read it before diving into a subsystem; the per-section walkthroughs
-in `docs/` go deeper.
+This is the page to read before the code: what starts when, and three things followed from one end to the other.
 
-It describes the kernel as it stands today: a single-address-space AArch64 kernel.
-The MMU is enabled with an identity map plus a high-half alias (described below).
-There is no general userspace and no SMP or networking, and the kernel does not
-yet enforce per-section W^X for its own image. The EL0/EL1 privilege boundary,
-however, is established, tested, and exercised by a real program: a static ELF64
-is loaded from a file, mapped with per-segment W^X, and run at EL0, reaching the
-kernel only through trapped `svc` syscalls; a privileged instruction from EL0
-faults to EL1; the loaded process appears in `ps` and is reaped by `kill` (see the
-EL0/EL1 boundary and ELF-loader sections). SMP/preemption - and with it interactive
-mid-run kill from a concurrent prompt - is the next milestone.
-
-## Overview
-
-AEOS is a monolithic kernel that runs entirely at EL1 inside QEMU's `virt`
-machine. A few properties shape everything else:
-
-- **Identity-mapped single address space.** The MMU is on, but the running
-  kernel is identity-mapped: one L1 page table maps RAM as a Normal-WB cacheable
-  1GB block and the low MMIO window as a Device-nGnRnE block, so virtual equals
-  physical for the kernel. A TTBR1 high-half alias of RAM also exists at
-  `0xFFFFFF8000000000` and is demonstrated by reading the kernel image back
-  through it, but the kernel does not yet execute from the high half. This is an
-  identity map, not a relinked high-half kernel; TTBR0 is reserved for the future
-  per-process user mapping. The kernel loads at `0x40000000` and RAM ends at
-  `0x50000000` (256 MB).
-- **Two ways to make a syscall, one dispatcher.** The kernel itself runs at EL1,
-  where a "system call" is a direct C call: `syscall(num, ...)` in
-  `src/syscall/syscall.c` is a table lookup, not an `SVC` trap. An EL0 payload,
-  by contrast, issues `svc #0`, which traps into the EL1 vector table and is
-  routed through the SAME `syscall_handler`. The EL0 path is additive; the GUI
-  and shell keep using the direct-call path. The EL0/EL1 boundary is real and
-  tested but currently exercised by a one-shot in-kernel payload, not a scheduled
-  process (see the EL0/EL1 boundary section).
-- **Direct calls across layers.** Apps call window and VFS functions directly.
-  There is no message bus and no IPC. The one strict rule on call direction is
-  that drivers push events up and never call down into the GUI (see below).
-- **Hybrid scheduling.** A 100 Hz ARM Generic Timer FIQ drives the round-robin
-  scheduler, but the desktop is one hand-rolled main loop, not a preempted
-  process.
-
-## Layers
-
-From the hardware up:
+Everything except the user programs runs in the kernel, at EL1, at its physical addresses. The kernel sits at 0x40000000, and the 256 MB of RAM end at 0x50000000. There are no messages between the parts. They call each other's functions.
 
 ```text
-Apps (terminal, files, settings, about, calculator, sysmon, notes, tetris)
-  | on_paint / on_key / on_mouse / on_close callbacks
-GUI stack: event.c  window.c  wm.c  desktop.c  gui.c  notify.c
-  | fb_* primitives          ^ event queue (events flow UP only)
-Drivers: framebuffer  virtio_gpu  virtio_input  uart  semihosting
-  | QEMU virt MMIO
-Hardware @ EL1: GICv2, ARM Generic Timer (FIQ), PL011 UART, VirtIO
+Apps       terminal, files, settings, about, calculator, sysmon, notes, tetris
+Desktop    wm  window  desktop  notify  event        Shell   shell  editor
+Core       threads (src/proc)  memory (src/mm)  files (src/fs)  network (src/net)
+Drivers    framebuffer  virtio_gpu  virtio_input  virtio_net  uart  pl031  semihosting
+Hardware   GICv2, the ARM timer, PL011, PL031 and virtio, all from QEMU
 ```
 
-Alongside the GUI stack sit the core kernel services that everything relies on:
-memory management (`src/mm/`, the buddy PMM and the first-fit heap), interrupts
-(`src/interrupts/`, the EL1 vector table, GICv2, and the timer), processes
-(`src/proc/`, the PCB and round-robin scheduler), the syscall table
-(`src/syscall/`), the filesystem (`src/fs/`, the VFS over ramfs plus host
-persistence), and the freestanding library stand-ins (`src/lib/`).
-
-**Dependency direction is one-way.** Drivers push input up through `event_push`
-(`src/kernel/event.c`) and never call into `wm` or `desktop`. The window manager
-pulls events with `event_pop`; it does not reach back into a driver to ask for
-input. Apps depend on `window_*`, `wm_*`, and kernel services; nothing in the
-lower layers depends on a specific app. Keeping this acyclic is what lets you read
-one subsystem without unwinding the whole tree.
+Calls go down in that picture. The one thing that comes up is input. The drivers put it in the queue in `event.c`, and the window manager takes it out when it's ready. No driver knows there is a window manager.
 
 ## Boot order
 
-`kernel_main` in `src/kernel/main.c` brings up every subsystem in a fixed order.
-Do not reorder these without reading what each step depends on; several positions
-are load-bearing.
+`kernel_main` in `src/kernel/main.c` starts everything, one after the other. Most of the order is there for a reason.
 
-1. `uart_init` so there is a console for early diagnostics.
-2. `mm_init`, which runs `pmm_init` then `heap_init`. The heap must exist before
-   anything calls `kmalloc`, so this comes early. `mm_init` starts the PMM at
-   `__stack_top`, not at the heap end, so the buddy allocator never hands out the
-   boot stack's pages and the stack-guard sentinel survives.
-3. `vmm_init`, then `vmm_report`. This builds the identity page table plus the
-   TTBR1 high-half alias and turns on the MMU and caches. It runs after the heap
-   is up and before any driver, the GIC, or the first timer FIQ, so every later
-   MMIO and DMA access uses the final mapping. The kernel is identity-mapped, so
-   the PC is unchanged across the enable; `vmm_report` prints the SCTLR bits and
-   confirms the high-half alias.
-4. `interrupts_init` installs the EL1 vector table. This happens before any IRQ
-   source is enabled so a stray interrupt cannot land on an empty vector.
-5. `gic_init`, then `timer_init`, then `interrupts_enable`, then `timer_start`.
-   The controller and timer are configured before interrupts are unmasked, and
-   the timer is started last.
-6. `vfs_init`, then ramfs creation, then mounting `/`.
-7. `init_graphics`, which runs `fb_init` then `virtio_gpu_init`. The framebuffer
-   and GPU must be up before anything draws.
-8. `process_init` then `scheduler_init`. Then `smp_init` brings up secondary cores
-   1 through 3 via PSCI CPU_ON with a bounded handshake; a stuck or failed
-   secondary is logged and skipped so the primary always proceeds. The serial
-   shows `smp: core N online` per secondary and `smp: N cores online`.
-9. `syscall_init` to populate the syscall table, then `virtio_net_init` (probes the
-   virtio-net device and prints its MAC, no-ops if the device is absent) and
-   `pl031_init` (reads the PL031 RTC and logs the wall-clock time). Then two
-   one-shot EL0 runs (both before the shell, each run once, never looped). First a
-   round trip (`usermode_run_payload`) that drops to EL0, issues `svc #0` for getpid
-   and exit, and returns to the kernel - the serial shows "entered EL0", "svc N from
-   EL0", "returned to kernel"; SPSR=0x3C0 masks IRQ/FIQ so the running timer cannot
-   preempt the brief EL0 lifetime. Then the embedded test ELF is written to ramfs
-   `/hello` and `elf_exec_file("/hello")` loads and runs it at EL0 - the serial
-   shows the loader mapping it and the binary printing "hello, EL0!". A failed load
-   is logged and ignored so boot always continues. Last, when a net device is
-   present, a one-shot `ping 10.0.2.2` demo sends one ICMP echo to the slirp gateway
-   and logs the reply or a timeout; the bounded `net_ping` never hangs the boot, and
-   an absent device just logs that the demo was skipped.
-10. `shell_init`.
-11. `bootscreen_init`, stage updates, `gui_init`, then `gui_run` when graphical
-    mode is available.
+1. `uart_init`, so there's something to print to.
+2. `mm_init` sets up the page allocator and the heap. The pages start above the boot stack, because the allocator writes into free ones.
+3. `vmm_init` turns on the MMU and the caches. It comes before every driver, so they only ever see the final map.
+4. `interrupts_init` installs the vector table.
+5. `semihost_init` finds out whether QEMU answers semihosting calls. If it doesn't, the call traps, and that needs the vector table.
+6. `gic_init`, `timer_init` and `interrupts_enable`. From here on there's a tick.
+7. `scheduler_init` makes the code that is running into the first thread, `main`. Open files belong to a thread, so nothing can open one before this.
+8. The filesystem. If you saved one, it comes back now.
+9. The framebuffer and the display. With a display the boot screen goes up here.
+10. `smp_init` starts cores 1 to 3 one by one and waits for each, but not for ever. A core that doesn't start is logged and left out.
+11. `virtio_net_init`, and if there's a network card, the thread that listens to it.
+12. The programs that come with the kernel are written into the filesystem as `/hello`, `/crash` and `/loop`, and the shell's history is loaded.
+13. With a display, `gui_run`. Without one, or if you pressed T on the boot screen, `shell_run`. Neither comes back.
 
-If `gui_run` returns, or the user selects text mode at the boot screen, control
-falls through to `shell_run`, which reads UART and never returns.
+## From a click to the screen
 
-On boot the filesystem is also rehydrated: `fs_load_from_disk` (called from
-`kernel_main`) tries to read a saved image back into ramfs. A missing image just
-yields a fresh empty filesystem.
+1. The main loop, `wm_run`, wakes up every 10 ms. It calls `virtio_input_poll`, which takes what the tablet sent off its queue and puts it in the event queue.
+2. `wm_run` takes the events out one by one. A press of the button goes to `mouse_down`.
+3. The taskbar and the start menu get to look first, since they're drawn on top. If the click wasn't theirs, `mouse_down` looks for the top window under the pointer. If there is none, the click was on the desktop.
+4. The window comes to the front. If the click was in the area the app draws, the app's `on_mouse` gets it, with coordinates counted from the corner of that area. The app changes its own data and returns.
+5. The frame after that shows it. Every frame draws everything, so nobody has to say what changed.
 
-## Data flow one: a mouse click to a repaint
+## From `save` to a file on your machine
 
-This is the single-tick path through the window manager main loop, `wm_run` in
-`src/kernel/wm.c`.
+1. The shell finds `save` in its table and calls `cmd_save`, which calls `fs_save_to_disk`.
+2. `fs_save` walks the tree from the root and writes it into a buffer: a header, then an entry for each file and directory, each followed by what's in it.
+3. `semihost_open`, `semihost_write` and `semihost_close` put the buffer in `aeos_fs.img`. Each is one `hlt` instruction. QEMU does the work and goes on behind it. The kernel stands still meanwhile, so it only does this when you ask for it, at boot, and when it has crashed.
+4. On the next boot `fs_load_from_disk` reads the file back and `fs_load` builds the tree from it. It checks every number on the way.
 
-1. Each iteration, `wm_run` drains the input devices. `virtio_input_poll`
-   (`src/drivers/virtio_input.c`) pulls events off the device queue and the driver
-   calls `event_push` (`src/kernel/event.c`) to enqueue each one. The driver does
-   not touch the window manager directly.
-2. `wm_run` then drains the queue with `event_pop`, handing every event to
-   `wm_handle_event`.
-3. `wm_handle_event` routes by event type. A mouse button-down goes to
-   `handle_mouse_button`.
-4. `handle_mouse_button` finds the window under the cursor with `wm_window_at`,
-   focuses it with `wm_focus_window`, and calls that window's `on_mouse` callback
-   with window-relative coordinates.
-5. The app updates its own state and calls `window_invalidate`
-   (`src/kernel/window.c`), which sets `WINDOW_FLAG_DIRTY` on the window and calls
-   `wm_request_redraw`, marking the WM's redraw flag.
-6. Back in the loop, the frame tick forces a repaint every ~33 ms (30 FPS):
-   `wm_run` sets the redraw flag on each tick, so `wm_update_display` repaints
-   through `wm_redraw` whether or not an event arrived - this is what keeps the
-   wall clock and the open/close animations advancing without input. An event
-   that set the flag between ticks repaints immediately, so a click is
-   sub-frame responsive. `wm_redraw` runs every visible window's `on_paint`,
-   composites any active toast notifications above the windows, draws the
-   software mouse cursor, and flushes the framebuffer to the GPU.
+## From a ping to the answer
 
-Because the loop repaints every frame, live-content apps such as the system
-monitor graph and the notes caret advance on their own; they may also call
-`wm_request_redraw` directly, which is now redundant but harmless.
+When somebody pings the kernel:
 
-## Data flow two: a shell save to host persistence
+1. The network card writes the frame into a buffer the driver gave it. Nothing else happens yet.
+2. Within 10 ms the `net` thread wakes up, and `net_rx_poll` finds the frame and gives the buffer back.
+3. `net_rx_dispatch` looks at it from the outside in: Ethernet, IPv4, ICMP. At every step it checks the lengths before it reads on. What doesn't add up is dropped.
+4. An echo request goes back out through `net_tx` with the addresses swapped and new checksums.
 
-This is what happens when a user runs `save` in the shell.
+When you type `ping`, `net_ping` asks for the gateway's address with ARP, sends its own request and sleeps until the `net` thread says the answer came, or two seconds are over.
 
-1. The shell dispatches `save` to `cmd_save` (`src/kernel/shell.c`), which gets the
-   root filesystem with `vfs_get_root_fs` and calls `fs_save_to_disk`.
-2. `fs_save_to_disk` (`src/fs/fs_persist.c`) serializes the in-memory tree into a
-   flat buffer. `fs_save` writes a header, then `serialize_inode` walks the ramfs
-   inode tree recursively through the VFS, copying each inode's metadata, name,
-   and file data into the blob.
-3. With the blob built, `fs_save_to_disk` writes it to the host. It opens
-   `aeos_fs.img` with `semihost_open`, writes the bytes with `semihost_write`, and
-   closes with `semihost_close` (all in `src/drivers/semihosting.c`). Semihosting
-   is the only path off the emulated machine to the host filesystem.
-4. On the next boot, `fs_load_from_disk` reverses this: it reads `aeos_fs.img`
-   back with `semihost_read`, validates the header magic, and `fs_load`
-   reconstructs the inode tree via `deserialize_inodes`.
+## Rules that are easy to break
 
-Semihosting blocks the kernel for the duration of the host I/O, which is why a
-save is run from the shell or a deliberate call site and not from inside an
-interrupt or the per-tick WM loop.
-
-## Data flow three: a ping to an ICMP echo reply
-
-This is what happens when a user runs `ping 10.0.2.2` (or the one-shot boot demo
-runs it).
-
-1. The shell dispatches `ping` to `cmd_ping` (`src/kernel/shell.c`), which parses
-   the dotted-quad argument and calls `net_ping` (`src/net/net.c`).
-2. `net_ping` resolves the gateway MAC with `arp_resolve` if needed, records the
-   awaited ICMP id and sequence under the driver's `net_lock`, releases the lock,
-   and sends the echo request with `icmp_send_echo`. The send goes out through
-   `net_tx` (`src/drivers/virtio_net.c`), which posts the frame on the TX queue.
-3. The poll loop calls `net_rx_poll`, which pulls a received frame off the RX
-   queue, and hands it to `net_rx_dispatch`. That parser bounds-checks every layer
-   (Ethernet, ARP or IPv4, ICMP) before indexing and drops on any inconsistency.
-4. On a type-0 ICMP reply whose id and sequence match the awaited pair, the pending
-   state flips its `got_reply` flag under `net_lock`, and `net_ping` returns success
-   to the shell, which prints the reply line. Both `arp_resolve` and `net_ping`
-   poll with a bound, so neither ever hangs the prompt.
-
-The driver is poll-driven, not interrupt-driven, so this whole path runs on the
-calling thread and the same code serves the production boot and the headless test
-runner (which has no GIC or timer).
-
-The taskbar reads the PL031 RTC directly: `desktop_draw_taskbar`
-(`src/kernel/desktop.c`) reads `RTC_DR` through the identity-mapped Device block
-each frame and formats it with `pl031_format_hms`, so the clock is real
-wall-clock time rather than an uptime counter.
-
-## Constraints
-
-These follow from the properties above and are easy to violate by accident:
-
-- **One scheduling CPU.** Secondary cores come online via PSCI but park in `wfe`;
-  only the primary runs scheduled work, so there is no cross-core preemption. The
-  shared state that two cores could touch is now lock-protected rather than relying
-  on a single-CPU assumption: the scheduler runqueue takes `scheduler_lock`, the
-  net RX/TX path takes `net_lock`, and the kprintf crash-dump ring takes
-  `kprintf_ring_lock` (additive to the exception handler's DAIF mask, which remains
-  the same-core exclusion). Cross-core preemptive scheduling is the next milestone.
-- **No floating point or SIMD at EL1.** The kernel is built with
-  `-mgeneral-regs-only` because CPACR_EL1 does not enable Q-register access, so
-  any float or vectorized integer code traps. Animations use Q0.8 fixed-point in
-  `src/lib/anim.c`, and the calculator uses int64 fixed-point.
-- **Allocators are not interrupt-safe.** `kmalloc`, `kfree`, and the PMM page ops
-  must never run from an interrupt handler; an FIQ landing mid-allocation corrupts
-  the free lists. Heap block headers carry a magic value so corruption fires a
-  fatal log at the site, and `kfree` refuses a caller pointer whose magic is
-  wrong, but the rule is to never allocate in interrupt context in the first
-  place. The scheduler tick guards against this with an early return before it is
-  initialized.
-- **Identity mapping, no demand paging.** The MMU is enabled but the
-  kernel runs through an identity map, so virtual equals physical and there is no
-  copy-on-write and no `mmap`. The whole KERNEL (code, rodata, data, heap, stack)
-  lives in one RWX 1GB block, so there is no per-section W^X for the kernel yet - a
-  later milestone once finer-grained kernel tables land. LOADED EL0 code, by
-  contrast, does get per-segment W^X (executable segments are mapped read-only).
-  User-pointer validation now exists for `sys_write` (the EL0 buffer is range-checked
-  against the mapped window), but it is not yet a general `copy_from_user` covering
-  every syscall. The heap is 4 MB and its base moves with the kernel image size.
-- **File-scope state, no loose globals.** The window manager, event queue,
-  scheduler, and VFS each keep their state in file-scope `static` variables rather
-  than exported globals.
-
-## The EL0/EL1 boundary
-
-The kernel runs at EL1; a minimal in-kernel payload can be run at EL0, and that
-transition is the kernel's first real privilege boundary. The pieces:
-
-- **Entry.** `usermode_enter` (in `src/proc/usermode.c`, kept out of the
-  do-not-touch `context.asm`) saves the kernel's callee-saved registers and SP,
-  sets `ELR_EL1` to the user entry, `SP_EL0` to a user stack, `SPSR_EL1=0x3C0`
-  (EL0t with DAIF masked), and `eret`s. The eret lands at EL0 purely because of
-  the saved SPSR.
-- **The gateway.** At EL0, `svc #0` traps into the EL1 vector table entry
-  `el0_aarch64_sync` (`src/interrupts/vectors.asm`, VBAR+0x400), which decodes
-  `ESR_EL1` EC=0x15, pulls the syscall number and args from the saved register
-  frame, and calls the SAME `syscall_handler` the EL1 direct-call path uses. A
-  non-SVC synchronous exception from EL0 (for example a trapped privileged
-  instruction) takes the entry's other branch into the fault path.
-- **Return.** `SYS_EXIT` from the EL0 one-shot calls `usermode_return`, which
-  restores the saved kernel context and returns to the kernel caller, abandoning
-  the `svc` exception frame rather than `eret`-ing back to EL0.
-- **Isolation.** The user code page is mapped at VA `0x80000000` through a free
-  TTBR0 L1 slot (index 2) with AP=01 (EL0 accessible) and PXN=1 (EL1 cannot
-  execute it). The kernel's RAM block stays AP=00, so EL0 faults on every kernel
-  address. A privileged instruction from EL0 - `msr daifset` - traps to EL1 with
-  ESR EC=0x18 (because `SCTLR_EL1.UMA` is 0, the reset value the kernel never
-  changes) instead of executing.
-
-Both halves are proven headlessly by `make test`/`make audit`: `test_el0_roundtrip`
-asserts the kernel regains control after the round trip and that the getpid `svc`
-reached the dispatcher, and `test_el0_priv_trap` asserts the privileged-instruction
-trap is EC=0x18. The production boot runs the round trip once and the serial shows
-the full cycle (entered EL0 / svc N from EL0 / returned to kernel) before the
-window manager loop starts.
-
-## Loading a real ELF at EL0
-
-The same EL0 mechanism now runs a real program loaded from a file. `elf_exec_file`
-(`src/proc/exec.c`) parses a static ELF64 off the VFS, validates the header
-(`elf_validate`, the reject-never-fault gate), and maps each `PT_LOAD` segment
-into the `0x80000000` user window with **per-segment W^X**: an executable segment
-(`PF_X`) is mapped read-only-executable (USER_TEXT, AP=11, so EL0 cannot rewrite
-its own code), data read-write-no-execute (USER_DATA). The BSS tail is zero-filled,
-a fresh EL0 stack is mapped above the top segment, and the program is entered at
-`e_entry` via the same proven one-shot. `sys_write` from EL0 bound-checks the user
-buffer against the mapped window before the kernel touches a byte.
-
-The loaded program is **registered** in a scheduler-independent process registry,
-so `ps` lists its pid, name, and state alongside the kernel threads. The `kill`
-command calls `process_kill(pid)`, which sets a flag on the registered process; the
-syscall handler honors that flag at the program's next `svc` boundary and reaps it
-(returns to the kernel) instead of resuming EL0. The production boot writes the
-embedded test binary to `/hello` and runs it once: the serial shows the loader
-mapping it, the binary printing "hello, EL0!" through `sys_write`, and control
-returning to the kernel before the window manager loop starts.
-
-**Honest scope.** Static ELF only - no dynamic linking, no relocations (locked: the
-loader rejects `ET_DYN`/PIE). One EL0 program runs at a time, in a single static
-user window. Because the loader runs the program SYNCHRONOUSLY to completion, the
-`kill` command reaps a REGISTERED process by pid (the flag is honored at the next
-`svc`, proven headlessly), but INTERACTIVE mid-run kill from a second live prompt
-while a program is executing is NOT yet delivered - there is no concurrent prompt,
-and that needs the SMP/preemption work of a later phase. So "a real userspace ELF
-runs at EL0, is visible in `ps`, and is reaped by `kill`" is accurate today;
-"interactive mid-run kill from a second prompt" is not. Per-section W^X for the
-KERNEL (it still runs from one coarse RWX 1GB block) and a general `copy_from_user`
-for every future syscall (only `sys_write` is covered) remain follow-on work.
+- No floating point and no vectors, anywhere in the kernel. The build refuses it.
+- Only core 0 runs threads. The run queue, the two allocators and the network queues have locks, so another core could join in. The filesystem has none, because only `main` opens files.
+- If you change `process_t`, `context.asm` has to agree. The build checks three of its offsets.
 
 ## Where to read next
 
-- `docs/` has a numbered walkthrough per subsystem.
-- `README.md` covers building, running, the desktop, and the shell command set.
-- Each `src/` subdirectory documents its own conventions and sharp edges.
+Each part has a page about why it is the way it is and what went wrong on the way:
+[boot and output](docs/01-basic-output/README.md),
+[memory](docs/02-memory-management/README.md),
+[interrupts and crashes](docs/03-interrupts-exceptions/README.md),
+[threads](docs/04-process-management/README.md),
+[user programs](docs/05-system-calls/README.md),
+[files](docs/06-virtual-filesystem/README.md),
+[the shell and the editor](docs/07-interactive-shell/README.md),
+[the desktop](docs/08-graphics-gui/README.md),
+[drivers](docs/09-virtio-drivers/README.md) and
+[apps](docs/10-gui-applications/README.md).
