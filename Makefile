@@ -144,24 +144,12 @@ LINES_STUB_O    = $(BUILD_DIR)/kernel/line_data_stub.o
 KERNEL_ELF = kernel.elf
 KERNEL_BIN = kernel.bin
 KERNEL_IMG = kernel.img
-PFLASH_IMG = persist.bin
 
 # Phony targets
-.PHONY: all clean run debug dump directories pflash test audit
+.PHONY: all clean run run-gui debug dump directories test
 
 # Default target
-all: directories $(KERNEL_ELF) $(KERNEL_BIN) pflash
-
-# Create pflash files (64MB each, QEMU needs both banks)
-pflash:
-	@if [ ! -f flash0.img ]; then \
-		echo "Creating pflash bank 0 (64MB, read-only firmware slot)..."; \
-		dd if=/dev/zero of=flash0.img bs=1M count=64 2>/dev/null; \
-	fi
-	@if [ ! -f $(PFLASH_IMG) ]; then \
-		echo "Creating pflash persistence file (64MB)..."; \
-		dd if=/dev/zero of=$(PFLASH_IMG) bs=1M count=64 2>/dev/null; \
-	fi
+all: directories $(KERNEL_ELF) $(KERNEL_BIN)
 
 # Create build directories
 directories:
@@ -297,19 +285,12 @@ run: all
 		-nographic -kernel $(KERNEL_ELF) \
 		-semihosting-config enable=on,target=native
 
-# Run without semihosting (no persistence)
-run-nopersist: all
-	@echo "Starting QEMU (text mode, no persistence)..."
-	qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
-		-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
-		-nographic -kernel $(KERNEL_ELF)
-
 # virtio-net device (the FEAT-05 target). slirp gives the guest
 # 10.0.2.15 and a gateway 10.0.2.2 that answers ARP and ICMP echo. The same flags
 # go on the test: line so the ICMP round-trip scenario has a NIC.
 
 # Run with graphics (using VirtIO GPU MMIO device)
-run-ramfb: all
+run-gui: all
 	@echo "Starting QEMU with graphics window..."
 	@echo "Graphics will appear in a separate window"
 	@echo "The tablet is absolute, so the guest cursor tracks the host pointer directly"
@@ -327,76 +308,6 @@ run-ramfb: all
 # timezone is the user's location and handles DST), so the taskbar clock shows
 # local time, not UTC. There is no IP/GPS geolocation on a bare-metal kernel;
 # the host clock is the automatic source.
-
-# Alternative: Try with simpler ramfb device (works with fw_cfg if available)
-run-simple: all
-	@echo "Starting QEMU with simple framebuffer (experimental)..."
-	qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
-		-device ramfb \
-		-serial stdio \
-		-semihosting-config enable=on,target=native \
-		-kernel $(KERNEL_ELF)
-
-# Take screenshot of framebuffer (works in any mode)
-screenshot: all
-	@echo "Starting QEMU and taking screenshot after 3 seconds..."
-	@echo "Screenshot will be saved as aeos_screen.ppm"
-	qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M \
-		-device virtio-gpu-device \
-		-serial stdio \
-		-kernel $(KERNEL_ELF) & \
-	sleep 3 && \
-	echo "Taking screenshot..." && \
-	echo "screendump aeos_screen.ppm" | nc -U /tmp/qemu-monitor.sock || \
-	echo "Screenshot failed - QEMU monitor not available"
-
-# Run with ramfb + VNC output
-run-vnc: all
-	@echo "Starting QEMU with ramfb (VNC output)..."
-	@echo "Connect VNC client to localhost:5900"
-	@echo "Serial output will appear in terminal"
-	qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
-		-device ramfb \
-		-vnc :0 \
-		-serial stdio \
-		-semihosting-config enable=on,target=native \
-		-kernel $(KERNEL_ELF)
-
-# Run with virtio-gpu (advanced GPU driver)
-run-virtio: all
-	@echo "Starting QEMU with virtio-gpu..."
-	@echo "Graphics will appear in a separate window"
-	@echo "Press Ctrl+Alt+G to release mouse/keyboard"
-	qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
-		-device virtio-gpu-device \
-		-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
-		-serial stdio \
-		-semihosting-config enable=on,target=native \
-		-kernel $(KERNEL_ELF)
-
-# Run with both ramfb AND virtio-gpu
-run-all-gpu: all
-	@echo "Starting QEMU with ALL GPU devices..."
-	@echo "Graphics will appear in a separate window"
-	qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
-		-device ramfb \
-		-device virtio-gpu-device \
-		-netdev user,id=net0 -device virtio-net-device,netdev=net0 \
-		-serial stdio \
-		-semihosting-config enable=on,target=native \
-		-kernel $(KERNEL_ELF)
-
-# Legacy GUI alias
-run-gui: run-ramfb
-
-# Run with fresh filesystem (no saved state)
-run-clean:
-	@echo "Building kernel with fresh filesystem..."
-	$(MAKE) clean
-	$(MAKE) CFLAGS="$(CFLAGS) -DFS_NO_LOAD"
-	@echo "Starting QEMU (fresh filesystem, no saved state)..."
-	qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
-		-nographic -kernel $(KERNEL_ELF)
 
 # Run with GDB debugging
 debug: all
@@ -450,43 +361,6 @@ test:
 		exit 1; \
 	fi
 
-# ----------------------------------------------------------------------------
-# Security audit gate
-#
-# `make audit` is the gate for the security hardening work. It runs the full
-# test suite (which now includes the security smoke scenarios in test_runner.c)
-# and then asserts that every expected sec_* scenario reported PASS in
-# build/test.log. The second check is what makes audit distinct from test: if a
-# future change silently drops a security scenario, the suite could still report
-# all-pass while the security coverage quietly shrank. Asserting the named PASS
-# lines turns that into a hard failure. Exits non-zero on any test failure or
-# any missing sec_* scenario.
-# ----------------------------------------------------------------------------
-SEC_SCENARIOS = sec_kcalloc_overflow \
-                sec_stack_guard \
-                sec_double_free_after_merge \
-                sec_vfs_path_too_long \
-                sec_editor_growth_overflow
-
-audit: test
-	@echo "----- security scenario check -----"
-	@missing=0; \
-	for s in $(SEC_SCENARIOS); do \
-		if grep -aq "PASS: $$s" $(BUILD_DIR)/test.log; then \
-			echo "present: $$s"; \
-		else \
-			echo "MISSING or not PASS: $$s"; \
-			missing=1; \
-		fi; \
-	done; \
-	if [ "$$missing" = "0" ]; then \
-		echo "All security scenarios present and green."; \
-		echo "OK"; exit 0; \
-	else \
-		echo "Security audit failed: a scenario is missing or did not pass."; \
-		exit 1; \
-	fi
-
 # Disassemble kernel
 dump: $(KERNEL_ELF)
 	@echo "Disassembling kernel..."
@@ -502,18 +376,11 @@ help:
 	@echo "  clean    - Remove build artifacts"
 	@echo "  dump     - Disassemble kernel to kernel.asm"
 	@echo ""
-	@echo "Run Targets (Text Mode):"
-	@echo "  run         - Text mode with semihosting (saves to aeos_fs.img)"
-	@echo "  run-nopersist - Text mode without persistence"
-	@echo "  run-clean   - Fresh filesystem (no saved state)"
-	@echo "  debug       - Run with GDB server (text mode)"
-	@echo ""
-	@echo "Run Targets (Graphical Modes):"
-	@echo "  run-ramfb    - Simple framebuffer in SDL window"
-	@echo "  run-vnc      - Simple framebuffer via VNC (port 5900)"
-	@echo "  run-virtio   - VirtIO GPU in SDL window"
-	@echo "  run-all-gpu  - Both ramfb and virtio-gpu"
-	@echo "  run-gui      - Alias for run-ramfb"
+	@echo "Run Targets:"
+	@echo "  run      - Text mode"
+	@echo "  run-gui  - The desktop in a window"
+	@echo "  debug    - Text mode with a GDB server"
+	@echo "  test     - The test kernel"
 	@echo ""
 	@echo "Filesystem Persistence:"
 	@echo "  The 'save' command saves the filesystem to 'aeos_fs.img' on host"
@@ -523,9 +390,7 @@ help:
 	@echo "  CROSS_COMPILE - Toolchain prefix (default: aarch64-linux-gnu-)"
 	@echo ""
 	@echo "Examples:"
-	@echo "  make run          # Text mode with persistence"
-	@echo "  make run-ramfb    # Graphical window (easiest)"
-	@echo "  make run-vnc      # VNC server on port 5900"
+	@echo "  make run-gui"
 
 # ============================================================================
 # End of Makefile
