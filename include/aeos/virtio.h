@@ -9,7 +9,13 @@
 
 #include <aeos/types.h>
 
-/* VirtIO MMIO registers (QEMU virt board) */
+/* The QEMU virt board has 32 slots for devices. Which one a device is in depends
+ * on the order of the -device flags. */
+#define VIRTIO_MMIO_BASE    0x0a000000
+#define VIRTIO_MMIO_SIZE    0x200
+#define VIRTIO_MMIO_COUNT   32
+
+/* Registers of a slot */
 #define VIRTIO_MMIO_MAGIC           0x000  /* 'virt' */
 #define VIRTIO_MMIO_VERSION         0x004  /* Version (should be 2) */
 #define VIRTIO_MMIO_DEVICE_ID       0x008  /* Device type */
@@ -37,6 +43,9 @@
 #define VIRTIO_MMIO_QUEUE_USED_HIGH 0x0a4  /* Queue used high 32 bits */
 #define VIRTIO_MMIO_CONFIG_GENERATION 0x0fc /* Configuration generation */
 
+/* What VIRTIO_MMIO_MAGIC reads as: "virt" */
+#define VIRTIO_MAGIC        0x74726976
+
 /* VirtIO device IDs */
 #define VIRTIO_ID_NETWORK   1
 #define VIRTIO_ID_BLOCK     2
@@ -44,6 +53,7 @@
 #define VIRTIO_ID_RNG       4
 #define VIRTIO_ID_BALLOON   5
 #define VIRTIO_ID_GPU       16
+#define VIRTIO_ID_INPUT     18
 
 /* VirtIO status register bits */
 #define VIRTIO_STATUS_ACKNOWLEDGE   1
@@ -87,23 +97,6 @@ typedef struct {
     uint16_t idx;
     virtq_used_elem_t ring[];
 } __attribute__((packed)) virtq_used_t;
-
-/* VirtIO device structure */
-typedef struct {
-    volatile uint32_t *mmio_base;  /* MMIO register base */
-    uint32_t device_id;            /* Device type */
-    uint32_t vendor_id;            /* Vendor ID */
-    uint64_t features;             /* Supported features */
-    bool initialized;              /* Initialization status */
-} virtio_device_t;
-
-/**
- * Initialize VirtIO device
- * @param base MMIO base address
- * @param dev Output device structure
- * @return 0 on success, -1 on error
- */
-int virtio_init_device(volatile void *base, virtio_device_t *dev);
 
 /**
  * Write to VirtIO MMIO register
