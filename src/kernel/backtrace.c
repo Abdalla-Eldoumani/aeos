@@ -178,7 +178,7 @@ void crash_dump_save(const char *path)
         return;
     }
 
-    crash_dump_fd = semihost_open(path, SEMIHOST_OPEN_W);
+    crash_dump_fd = semihost_open(path, SEMIHOST_OPEN_WB);
     if (crash_dump_fd < 0) {
         kprintf("crash dump: semihost_open(%s) failed\n", path);
         return;
