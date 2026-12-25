@@ -143,80 +143,6 @@ bool shell_has_pipe_input(void)
     return shell_active_input != NULL;
 }
 
-/* Forward declarations for built-in commands */
-static int cmd_help(int argc, char **argv);
-static int cmd_clear(int argc, char **argv);
-static int cmd_echo(int argc, char **argv);
-static int cmd_ps(int argc, char **argv);
-static int cmd_meminfo(int argc, char **argv);
-static int cmd_ls(int argc, char **argv);
-static int cmd_cat(int argc, char **argv);
-static int cmd_touch(int argc, char **argv);
-static int cmd_mkdir(int argc, char **argv);
-static int cmd_cd(int argc, char **argv);
-static int cmd_pwd(int argc, char **argv);
-static int cmd_rm(int argc, char **argv);
-static int cmd_cp(int argc, char **argv);
-static int cmd_mv(int argc, char **argv);
-static int cmd_save(int argc, char **argv);
-static int cmd_uname(int argc, char **argv);
-static int cmd_uptime(int argc, char **argv);
-static int cmd_irqinfo(int argc, char **argv);
-static int cmd_edit(int argc, char **argv);
-static int cmd_history(int argc, char **argv);
-static int cmd_time(int argc, char **argv);
-static int cmd_hexdump(int argc, char **argv);
-static int cmd_write(int argc, char **argv);
-static int cmd_grep(int argc, char **argv);
-static int cmd_exit(int argc, char **argv);
-static int cmd_startx(int argc, char **argv);
-static int cmd_run_elf(int argc, char **argv);
-static int cmd_spin(int argc, char **argv);
-static int cmd_kill(int argc, char **argv);
-static int cmd_ping(int argc, char **argv);
-
-/* Built-in command table */
-typedef struct {
-    const char *name;
-    int (*func)(int argc, char **argv);
-    const char *description;
-} shell_cmd_t;
-
-static const shell_cmd_t builtin_commands[] = {
-    {"help",    cmd_help,    "Show this help message"},
-    {"clear",   cmd_clear,   "Clear the screen"},
-    {"echo",    cmd_echo,    "Print text to console"},
-    {"ps",      cmd_ps,      "List running processes"},
-    {"meminfo", cmd_meminfo, "Display memory information"},
-    {"ls",      cmd_ls,      "List files in directory"},
-    {"cat",     cmd_cat,     "Display file contents"},
-    {"touch",   cmd_touch,   "Create empty file"},
-    {"mkdir",   cmd_mkdir,   "Create directory"},
-    {"cd",      cmd_cd,      "Change directory"},
-    {"pwd",     cmd_pwd,     "Print working directory"},
-    {"rm",      cmd_rm,      "Remove file or directory"},
-    {"cp",      cmd_cp,      "Copy file"},
-    {"mv",      cmd_mv,      "Move/rename file"},
-    {"save",    cmd_save,    "Save filesystem to persistent storage"},
-    {"uname",   cmd_uname,   "Show system information"},
-    {"uptime",  cmd_uptime,  "Show system uptime"},
-    {"irqinfo", cmd_irqinfo, "Show interrupt statistics"},
-    {"edit",    cmd_edit,    "Edit file (vim-like editor)"},
-    {"vi",      cmd_edit,    "Edit file (alias for edit)"},
-    {"history", cmd_history, "Show command history"},
-    {"time",    cmd_time,    "Time command execution"},
-    {"hexdump", cmd_hexdump, "Hex dump of file contents"},
-    {"write",   cmd_write,   "Write text to file"},
-    {"grep",    cmd_grep,    "Search for pattern in file"},
-    {"exit",    cmd_exit,    "Turn the machine off"},
-    {"startx",  cmd_startx,  "Start graphical desktop environment"},
-    {"exec",    cmd_run_elf, "Load and run a static ELF64 at EL0"},
-    {"spin",    cmd_spin,    "Start a thread that never gives up the CPU"},
-    {"kill",    cmd_kill,    "End a process by PID"},
-    {"ping",    cmd_ping,    "Ping an IPv4 host (ICMP echo)"},
-    {NULL,      NULL,        NULL}
-};
-
 /**
  * Add command to history
  */
@@ -590,30 +516,6 @@ int shell_parse(char *line, int *argc, char **argv)
 }
 
 /**
- * Execute a built-in command
- */
-int shell_execute(int argc, char **argv)
-{
-    int i;
-
-    if (argc == 0) {
-        return 0;
-    }
-
-    /* Look for built-in command */
-    for (i = 0; builtin_commands[i].name != NULL; i++) {
-        if (strcmp(argv[0], builtin_commands[i].name) == 0) {
-            return builtin_commands[i].func(argc, argv);
-        }
-    }
-
-    /* Command not found */
-    kprintf("%s: command not found\n", argv[0]);
-    kprintf("Type 'help' for available commands\n");
-    return -1;
-}
-
-/**
  * Run a command line, which can be several commands with | between them
  */
 void shell_run_line(char *line)
@@ -707,55 +609,6 @@ void shell_run(void)
 /* ========================================================================== */
 /* Built-in Commands                                                         */
 /* ========================================================================== */
-
-/**
- * help - Show available commands
- */
-static int cmd_help(int argc, char **argv)
-{
-    (void)argc;
-    (void)argv;
-
-    kprintf("\n" ANSI_CYAN "Available commands:" ANSI_RESET "\n\n");
-
-    kprintf(ANSI_YELLOW "File Operations:" ANSI_RESET "\n");
-    kprintf("  " ANSI_GREEN "ls" ANSI_RESET "        - List files in directory\n");
-    kprintf("  " ANSI_GREEN "cat" ANSI_RESET "       - Display file contents\n");
-    kprintf("  " ANSI_GREEN "touch" ANSI_RESET "     - Create empty file\n");
-    kprintf("  " ANSI_GREEN "mkdir" ANSI_RESET "     - Create directory\n");
-    kprintf("  " ANSI_GREEN "rm" ANSI_RESET "        - Remove file or directory\n");
-    kprintf("  " ANSI_GREEN "cp" ANSI_RESET "        - Copy file\n");
-    kprintf("  " ANSI_GREEN "mv" ANSI_RESET "        - Move/rename file\n");
-    kprintf("  " ANSI_GREEN "cd" ANSI_RESET "        - Change directory\n");
-    kprintf("  " ANSI_GREEN "pwd" ANSI_RESET "       - Print working directory\n");
-    kprintf("  " ANSI_GREEN "write" ANSI_RESET "     - Write text to file\n");
-    kprintf("  " ANSI_GREEN "hexdump" ANSI_RESET "   - Hex dump of file contents\n");
-    kprintf("  " ANSI_GREEN "grep" ANSI_RESET "      - Search for pattern in file\n");
-
-    kprintf("\n" ANSI_YELLOW "Editor:" ANSI_RESET "\n");
-    kprintf("  " ANSI_GREEN "edit" ANSI_RESET "/" ANSI_GREEN "vi" ANSI_RESET "  - Vim-like text editor\n");
-
-    kprintf("\n" ANSI_YELLOW "System Information:" ANSI_RESET "\n");
-    kprintf("  " ANSI_GREEN "ps" ANSI_RESET "        - List running processes\n");
-    kprintf("  " ANSI_GREEN "meminfo" ANSI_RESET "   - Display memory information\n");
-    kprintf("  " ANSI_GREEN "uptime" ANSI_RESET "    - Show system uptime\n");
-    kprintf("  " ANSI_GREEN "irqinfo" ANSI_RESET "   - Show interrupt statistics\n");
-    kprintf("  " ANSI_GREEN "uname" ANSI_RESET "     - Show system information\n");
-
-    kprintf("\n" ANSI_YELLOW "Shell Utilities:" ANSI_RESET "\n");
-    kprintf("  " ANSI_GREEN "echo" ANSI_RESET "      - Print text to console\n");
-    kprintf("  " ANSI_GREEN "clear" ANSI_RESET "     - Clear the screen\n");
-    kprintf("  " ANSI_GREEN "history" ANSI_RESET "   - Show command history\n");
-    kprintf("  " ANSI_GREEN "time" ANSI_RESET "      - Time command execution\n");
-    kprintf("  " ANSI_GREEN "help" ANSI_RESET "      - Show this help message\n");
-
-    kprintf("\n" ANSI_YELLOW "Persistence:" ANSI_RESET "\n");
-    kprintf("  " ANSI_GREEN "save" ANSI_RESET "      - Save filesystem to host\n");
-    kprintf("  " ANSI_GREEN "exit" ANSI_RESET "      - Exit the shell\n");
-
-    kprintf("\n");
-    return 0;
-}
 
 /**
  * clear - Clear screen
@@ -1839,6 +1692,93 @@ static int cmd_ping(int argc, char **argv)
                 (uint32_t)ip[0], (uint32_t)ip[1], (uint32_t)ip[2], (uint32_t)ip[3]);
     }
     return rc;
+}
+
+/* ============================================================================
+ * The command table
+ * ============================================================================ */
+
+static int cmd_help(int argc, char **argv);
+
+/* help prints this from top to bottom. A row without a name is a heading. */
+static const struct {
+    const char *name;
+    int (*func)(int argc, char **argv);
+    const char *description;
+} commands[] = {
+    {NULL,      NULL,        "Files"},
+    {"ls",      cmd_ls,      "List a directory"},
+    {"cd",      cmd_cd,      "Go to another directory"},
+    {"pwd",     cmd_pwd,     "Say which directory this is"},
+    {"cat",     cmd_cat,     "Print a file"},
+    {"write",   cmd_write,   "Put text in a file"},
+    {"edit",    cmd_edit,    "Edit a file in a small vim (vi does the same)"},
+    {"vi",      cmd_edit,    NULL},
+    {"cp",      cmd_cp,      "Copy a file"},
+    {"mv",      cmd_mv,      "Move or rename a file"},
+    {"rm",      cmd_rm,      "Remove a file, or a directory with -r"},
+    {"mkdir",   cmd_mkdir,   "Make a directory"},
+    {"touch",   cmd_touch,   "Make an empty file"},
+    {"grep",    cmd_grep,    "Find text in a file or in what a pipe sends"},
+    {"hexdump", cmd_hexdump, "Print the bytes of a file"},
+    {"save",    cmd_save,    "Keep the files for the next boot"},
+
+    {NULL,      NULL,        "Programs and threads"},
+    {"exec",    cmd_run_elf, "Run a program in user mode. Try /hello, /crash and /loop"},
+    {"ps",      cmd_ps,      "List the threads"},
+    {"spin",    cmd_spin,    "Start a thread that never gives up the CPU"},
+    {"kill",    cmd_kill,    "End a thread or a program by its pid"},
+
+    {NULL,      NULL,        "The machine"},
+    {"ping",    cmd_ping,    "Ping an address, or the gateway without one"},
+    {"meminfo", cmd_meminfo, "Show how much memory is used"},
+    {"uptime",  cmd_uptime,  "Show how long it has been running"},
+    {"irqinfo", cmd_irqinfo, "Count the interrupts and exceptions"},
+    {"uname",   cmd_uname,   "Say what this is"},
+    {"startx",  cmd_startx,  "Start the desktop"},
+    {"exit",    cmd_exit,    "Turn the machine off"},
+
+    {NULL,      NULL,        "The shell"},
+    {"help",    cmd_help,    "Print this"},
+    {"history", cmd_history, "List the last commands"},
+    {"time",    cmd_time,    "Time a command"},
+    {"echo",    cmd_echo,    "Print some text"},
+    {"clear",   cmd_clear,   "Clear the screen"},
+};
+#define COMMAND_COUNT (sizeof(commands) / sizeof(commands[0]))
+
+/**
+ * help - List the commands
+ */
+static int cmd_help(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    for (uint32_t i = 0; i < COMMAND_COUNT; i++) {
+        if (commands[i].name == NULL) {
+            kprintf("\n" ANSI_YELLOW "%s" ANSI_RESET "\n", commands[i].description);
+        } else if (commands[i].description != NULL) {
+            kprintf("  " ANSI_GREEN "%-8s" ANSI_RESET " %s\n", commands[i].name, commands[i].description);
+        }
+    }
+    kprintf("\n");
+    return 0;
+}
+
+int shell_execute(int argc, char **argv)
+{
+    if (argc == 0) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < COMMAND_COUNT; i++) {
+        if (commands[i].name != NULL && strcmp(argv[0], commands[i].name) == 0) {
+            return commands[i].func(argc, argv);
+        }
+    }
+    kprintf("%s: command not found\n", argv[0]);
+    kprintf("Type 'help' for available commands\n");
+    return -1;
 }
 
 /* ============================================================================
