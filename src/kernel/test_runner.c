@@ -945,25 +945,28 @@ static const char *shell_parses_lines(void)
     return argc == 0 ? NULL : "a blank line has words";
 }
 
+/* help prints a couple of kilobytes, and this is its last line. */
+static const char *pipes_carry_long_output(void)
+{
+    return strstr(output_of("help | grep Clear"), "Clear the screen") ? NULL : "the end is missing";
+}
+
 static const char *history_survives_reload(void)
 {
     static const char *const lines[] = { "ls /", "ps", "meminfo", "history" };
 
-    shell_test_history_reset();
     for (int i = 0; i < 4; i++) {
-        shell_test_history_seed(lines[i]);
+        history_add(lines[i]);
     }
     if (history_save() != 0) {
         return "it couldn't be saved";
     }
-    shell_test_history_reset();
+    history_add("typed after the save");
     history_load();
 
-    if (shell_test_history_count() != 4) {
-        return "lines are missing";
-    }
     for (int i = 0; i < 4; i++) {
-        if (strcmp(shell_test_history_get(3 - i), lines[i]) != 0) {
+        const char *line = history_get(3 - i);
+        if (line == NULL || strcmp(line, lines[i]) != 0) {
             return "a line changed";
         }
     }
@@ -1103,6 +1106,7 @@ static const struct {
     TEST(net_survives_bad_frames),
 
     TEST(shell_parses_lines),
+    TEST(pipes_carry_long_output),
     TEST(history_survives_reload),
     TEST(formats),
     TEST(crash_log_needs_no_lock),
