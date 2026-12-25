@@ -375,187 +375,173 @@ void *memmove(void *dest, const void *src, size_t n)
     return dest;
 }
 
-/* Variable argument list support for snprintf */
-typedef __builtin_va_list va_list;
-#define va_start(ap, last) __builtin_va_start(ap, last)
-#define va_arg(ap, type)   __builtin_va_arg(ap, type)
-#define va_end(ap)         __builtin_va_end(ap)
-
-/**
- * Format integer to buffer with optional width and padding
- */
-static int format_uint(char *buf, size_t size, size_t pos, uint32_t value, int base)
+/* Writes value into buf, which holds 20 digits, and returns how many it took. */
+static int to_digits(char *buf, uint64_t value, uint32_t base, bool upper)
 {
-    char tmp[16];
-    int i = 0;
-    int count = 0;
-    const char *digits = "0123456789abcdef";
+    const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    char reversed[20];
+    int len = 0;
 
-    if (value == 0) {
-        if (pos < size - 1) {
-            buf[pos] = '0';
-            count = 1;
-        }
-        return count;
-    }
-
-    while (value > 0 && i < 16) {
-        tmp[i++] = digits[value % base];
+    do {
+        reversed[len++] = digits[value % base];
         value /= base;
-    }
+    } while (value != 0);
 
-    while (i > 0 && pos + count < size - 1) {
-        buf[pos + count] = tmp[--i];
-        count++;
+    for (int i = 0; i < len; i++) {
+        buf[i] = reversed[len - 1 - i];
     }
-
-    return count;
+    return len;
 }
 
-/**
- * Format integer to buffer with width and zero-pad support
- */
-static int format_uint_padded(char *buf, size_t size, size_t pos,
-                              uint32_t value, int base, int width, char pad)
+int vformat(format_put_fn put, void *arg, const char *fmt, va_list args)
 {
-    char tmp[16];
-    int i = 0;
     int count = 0;
-    int padding;
-    const char *digits = "0123456789abcdef";
 
-    if (value == 0) {
-        tmp[i++] = '0';
-    } else {
-        while (value > 0 && i < 16) {
-            tmp[i++] = digits[value % base];
-            value /= base;
+    for (; *fmt != '\0'; fmt++) {
+        if (*fmt != '%') {
+            put(*fmt, arg);
+            count++;
+            continue;
         }
-    }
+        fmt++;
 
-    /* Add padding if needed */
-    padding = width - i;
-    while (padding > 0 && pos + count < size - 1) {
-        buf[pos + count] = pad;
-        count++;
-        padding--;
-    }
+        bool left = false;
+        bool zeros = false;
+        for (; *fmt == '-' || *fmt == '0'; fmt++) {
+            if (*fmt == '-') {
+                left = true;
+            } else {
+                zeros = true;
+            }
+        }
 
-    /* Write digits */
-    while (i > 0 && pos + count < size - 1) {
-        buf[pos + count] = tmp[--i];
-        count++;
+        int width = 0;
+        while (*fmt >= '0' && *fmt <= '9') {
+            width = width * 10 + (*fmt++ - '0');
+        }
+
+        int precision = -1;
+        if (*fmt == '.') {
+            fmt++;
+            precision = 0;
+            while (*fmt >= '0' && *fmt <= '9') {
+                precision = precision * 10 + (*fmt++ - '0');
+            }
+        }
+
+        bool wide = false;      /* long is 64 bits here, so l and ll are the same */
+        while (*fmt == 'l') {
+            wide = true;
+            fmt++;
+        }
+
+        char digits[20];
+        const char *text = digits;
+        const char *prefix = "";
+        int len = 0;
+
+        switch (*fmt) {
+            case 'd':
+            case 'i': {
+                int64_t value = wide ? va_arg(args, int64_t) : va_arg(args, int32_t);
+                if (value < 0) {
+                    prefix = "-";
+                }
+                len = to_digits(digits, value < 0 ? -(uint64_t)value : (uint64_t)value, 10, false);
+                break;
+            }
+            case 'u':
+            case 'x':
+            case 'X': {
+                uint64_t value = wide ? va_arg(args, uint64_t) : va_arg(args, uint32_t);
+                len = to_digits(digits, value, *fmt == 'u' ? 10 : 16, *fmt == 'X');
+                break;
+            }
+            case 'p':
+                prefix = "0x";
+                zeros = true;
+                width = 18;
+                len = to_digits(digits, (uint64_t)va_arg(args, void *), 16, false);
+                break;
+            case 's':
+                text = va_arg(args, const char *);
+                if (text == NULL) {
+                    text = "(null)";
+                }
+                while (len != precision && text[len] != '\0') {
+                    len++;
+                }
+                zeros = false;
+                break;
+            case 'c':
+                digits[0] = (char)va_arg(args, int);
+                len = 1;
+                zeros = false;
+                break;
+            case '%':
+                digits[0] = '%';
+                len = 1;
+                break;
+            case '\0':
+                return count;
+            default:            /* print what we don't know as it is */
+                prefix = "%";
+                text = fmt;
+                len = 1;
+                break;
+        }
+
+        int padding = width - len - (int)strlen(prefix);
+        for (int i = 0; !left && !zeros && i < padding; i++) {
+            put(' ', arg);
+        }
+        for (const char *p = prefix; *p != '\0'; p++) {
+            put(*p, arg);
+        }
+        for (int i = 0; !left && zeros && i < padding; i++) {
+            put('0', arg);
+        }
+        for (int i = 0; i < len; i++) {
+            put(text[i], arg);
+        }
+        for (int i = 0; left && i < padding; i++) {
+            put(' ', arg);
+        }
+        count += len + (int)strlen(prefix) + (padding > 0 ? padding : 0);
     }
 
     return count;
 }
 
-/**
- * Simplified snprintf
- */
+struct buffer {
+    char *at;
+    size_t room;        /* without the terminator */
+};
+
+static void put_in_buffer(char c, void *arg)
+{
+    struct buffer *b = arg;
+    if (b->room > 0) {
+        *b->at++ = c;
+        b->room--;
+    }
+}
+
 int snprintf(char *buf, size_t size, const char *fmt, ...)
 {
-    va_list args;
-    size_t pos = 0;
-    const char *str;
-    int32_t val;
-    uint32_t uval;
-
-    if (buf == NULL || size == 0 || fmt == NULL) {
+    if (buf == NULL || size == 0) {
         return 0;
     }
 
+    struct buffer b = { .at = buf, .room = size - 1 };
+    va_list args;
+
     va_start(args, fmt);
-
-    while (*fmt && pos < size - 1) {
-        if (*fmt == '%') {
-            fmt++;
-            int width = 0;
-            int precision = -1;
-            char pad_char = ' ';
-
-            /* Check for zero-pad flag */
-            if (*fmt == '0') {
-                pad_char = '0';
-                fmt++;
-            }
-
-            /* Parse width */
-            while (*fmt >= '0' && *fmt <= '9') {
-                width = width * 10 + (*fmt - '0');
-                fmt++;
-            }
-
-            /* Parse precision (e.g. %.40s caps the string at 40 chars) */
-            if (*fmt == '.') {
-                fmt++;
-                precision = 0;
-                while (*fmt >= '0' && *fmt <= '9') {
-                    precision = precision * 10 + (*fmt - '0');
-                    fmt++;
-                }
-            }
-
-            switch (*fmt) {
-                case 's':
-                    str = va_arg(args, const char *);
-                    if (str == NULL) str = "(null)";
-                    while (*str && pos < size - 1 && precision != 0) {
-                        buf[pos++] = *str++;
-                        if (precision > 0) precision--;
-                    }
-                    break;
-
-                case 'd':
-                    val = va_arg(args, int32_t);
-                    if (val < 0) {
-                        if (pos < size - 1) buf[pos++] = '-';
-                        val = -val;
-                    }
-                    if (width > 0) {
-                        pos += format_uint_padded(buf, size, pos, (uint32_t)val, 10, width, pad_char);
-                    } else {
-                        pos += format_uint(buf, size, pos, (uint32_t)val, 10);
-                    }
-                    break;
-
-                case 'u':
-                    uval = va_arg(args, uint32_t);
-                    if (width > 0) {
-                        pos += format_uint_padded(buf, size, pos, uval, 10, width, pad_char);
-                    } else {
-                        pos += format_uint(buf, size, pos, uval, 10);
-                    }
-                    break;
-
-                case 'x':
-                    uval = va_arg(args, uint32_t);
-                    if (width > 0) {
-                        pos += format_uint_padded(buf, size, pos, uval, 16, width, pad_char);
-                    } else {
-                        pos += format_uint(buf, size, pos, uval, 16);
-                    }
-                    break;
-
-                case '%':
-                    if (pos < size - 1) buf[pos++] = '%';
-                    break;
-
-                default:
-                    if (pos < size - 1) buf[pos++] = '%';
-                    if (pos < size - 1 && *fmt) buf[pos++] = *fmt;
-                    break;
-            }
-            if (*fmt) fmt++;
-        } else {
-            buf[pos++] = *fmt++;
-        }
-    }
-
-    buf[pos] = '\0';
+    vformat(put_in_buffer, &b, fmt, args);
     va_end(args);
 
-    return (int)pos;
+    *b.at = '\0';
+    return (int)(b.at - buf);
 }
 
 /* ============================================================================
