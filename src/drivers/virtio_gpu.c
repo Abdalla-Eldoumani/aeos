@@ -612,8 +612,8 @@ int virtio_gpu_update_display(void)
     klog_info("Setting up VirtIO GPU display:");
     klog_info("  Framebuffer: %ux%u @ %p", fb->width, fb->height, fb->base);
 
-    /* Determine pixel format (our framebuffer is XRGB8888) */
-    format = VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM;
+    /* Determine pixel format (our framebuffer is 0x00RRGGBB, so B,G,R,X in memory) */
+    format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
 
     /* Step 1: Create 2D resource */
     klog_debug("Step 1: Creating 2D resource...");
