@@ -48,8 +48,6 @@ void pmm_init(uint64_t mem_start, uint64_t mem_end, uint64_t kernel_end)
     uint64_t available_end;
     uint64_t current;
 
-    klog_info("Initializing Physical Memory Manager...");
-
     /* Initialize free lists */
     for (i = 0; i <= PMM_MAX_ORDER; i++) {
         pmm.free_lists[i] = NULL;
@@ -69,11 +67,6 @@ void pmm_init(uint64_t mem_start, uint64_t mem_end, uint64_t kernel_end)
     /* Available memory starts after kernel */
     available_start = kernel_end;
     available_end = mem_end;
-
-    kprintf("  Memory range: %p - %p\n", (void *)mem_start, (void *)mem_end);
-    kprintf("  Kernel ends at: %p\n", (void *)kernel_end);
-    kprintf("  Available: %p - %p\n", (void *)available_start, (void *)available_end);
-    kprintf("  Total pages: %u (%u MB)\n", (uint32_t)pmm.total_pages, (uint32_t)(pmm.total_pages * PAGE_SIZE / (1024 * 1024)));
 
     /*
      * Add all available memory to free lists
@@ -110,10 +103,8 @@ void pmm_init(uint64_t mem_start, uint64_t mem_end, uint64_t kernel_end)
 
     pmm.initialized = true;
 
-    kprintf("  Free pages: %u (%u MB)\n",
-            (uint32_t)pmm.free_pages,
-            (uint32_t)(pmm.free_pages * PAGE_SIZE / (1024 * 1024)));
-    klog_info("PMM initialization complete");
+    klog_info("RAM: %llu of %llu MB free, from %p", pmm.free_pages * PAGE_SIZE >> 20,
+              pmm.total_pages * PAGE_SIZE >> 20, (void *)available_start);
 }
 
 /**
@@ -169,7 +160,7 @@ uint64_t pmm_alloc_pages(uint32_t order)
 void pmm_free_pages(uint64_t addr, uint32_t order)
 {
     uint64_t buddy_addr;
-    uint32_t freed_order = order;  /* size the caller is returning, before coalescing mutates order */
+    size_t freed_pages = 1ull << order;
 
     if (!pmm.initialized) {
         klog_error("PMM not initialized");
@@ -216,54 +207,9 @@ void pmm_free_pages(uint64_t addr, uint32_t order)
     /* Add merged block to free list */
     add_to_free_list(addr, order);
 
-    /*
-     * Account only the pages the caller actually returned. pmm_alloc_pages
-     * decrements free_pages by the requested order and leaves any split-off
-     * buddies on the free lists without counting them as used. Those buddies
-     * therefore stay counted as free the whole time. Coalescing above merges
-     * such an already-free buddy into the returned block, so adding the merged
-     * (1 << order) here would count the buddy a second time. Add the originally
-     * allocated size to keep alloc and free symmetric.
-     */
-    pmm.free_pages += (1 << freed_order);
+    /* The buddies it was merged with were counted as free already. */
+    pmm.free_pages += freed_pages;
     spin_unlock_irqrestore(&pmm_lock, flags);
-}
-
-/**
- * Reserve a range of physical memory
- */
-void pmm_reserve_region(uint64_t start, uint64_t end)
-{
-    uint64_t current;
-    int order;  /* Use signed int to avoid comparison issues */
-
-    start = PAGE_ALIGN_DOWN(start);
-    end = PAGE_ALIGN_UP(end);
-
-    klog_debug("Reserving region: %p - %p", (void *)start, (void *)end);
-
-    /* Remove pages from free lists */
-    for (current = start; current < end; ) {
-        bool found = false;
-
-        /* Find largest block starting at current address */
-        for (order = PMM_MAX_ORDER; order >= 0; order--) {
-            uint64_t block_size = PAGE_SIZE << order;
-
-            if (current + block_size <= end &&
-                (current & (block_size - 1)) == 0 &&
-                take_from_free_list(current, (uint32_t)order)) {
-                pmm.free_pages -= (1 << order);
-                current += block_size;
-                found = true;
-                break;
-            }
-        }
-
-        if (!found) {
-            current += PAGE_SIZE;
-        }
-    }
 }
 
 /**
@@ -271,51 +217,9 @@ void pmm_reserve_region(uint64_t start, uint64_t end)
  */
 void pmm_get_stats(pmm_stats_t *stats)
 {
-    if (stats == NULL) {
-        return;
-    }
-
     stats->total_pages = pmm.total_pages;
     stats->free_pages = pmm.free_pages;
     stats->used_pages = pmm.total_pages - pmm.free_pages;
-    /* Always 0: there is no concept of "reserved" pages in the buddy
-     * allocator yet. The kernel image, heap, and stack are excluded from the
-     * PMM's range up front (see `mm_init`), so anything inside the PMM is
-     * free or in-flight. The struct field exists for future bookkeeping. */
-    stats->reserved_pages = 0;
-}
-
-/**
- * Print PMM state for debugging
- */
-void pmm_dump_state(void)
-{
-    uint32_t order;
-    uint32_t count;
-    free_block_t *block;
-
-    kprintf("\n=== PMM State ===\n");
-    kprintf("Memory: %p - %p\n", (void *)pmm.mem_start, (void *)pmm.mem_end);
-    kprintf("Total pages: %u\n", (uint32_t)pmm.total_pages);
-    kprintf("Free pages: %u\n", (uint32_t)pmm.free_pages);
-    kprintf("Used pages: %u\n", (uint32_t)(pmm.total_pages - pmm.free_pages));
-
-    kprintf("\nFree lists:\n");
-    for (order = 0; order <= PMM_MAX_ORDER; order++) {
-        count = 0;
-        block = pmm.free_lists[order];
-        while (block != NULL) {
-            count++;
-            block = block->next;
-        }
-        if (count > 0) {
-            kprintf("  Order %2u (%5u KB): %u blocks\n",
-                    order,
-                    (uint32_t)((PAGE_SIZE << order) / 1024),
-                    count);
-        }
-    }
-    kprintf("================\n\n");
 }
 
 /* ============================================================================
