@@ -86,7 +86,7 @@ static void draw_icon_shape(int32_t x, int32_t y, uint32_t color, int type)
  */
 static void draw_desktop_icon(desktop_icon_t *icon, int type)
 {
-    uint32_t label_width;
+    int32_t label_width;
     int32_t label_x;
 
     /* Selection highlight */
@@ -100,7 +100,7 @@ static void draw_desktop_icon(desktop_icon_t *icon, int type)
     draw_icon_shape(icon->x, icon->y, icon->icon_color, type);
 
     /* Draw label */
-    label_width = strlen(icon->name) * 8;
+    label_width = (int32_t)strlen(icon->name) * 8;
     label_x = icon->x + (ICON_WIDTH - label_width) / 2;
 
     /* Label background */
@@ -140,19 +140,19 @@ void desktop_draw_background(void)
     /* Draw vertical gradient */
     for (y = 0; y < height; y++) {
         /* Interpolate between top and bottom colors */
-        uint32_t r1 = (DESKTOP_BG_TOP >> 16) & 0xFF;
-        uint32_t g1 = (DESKTOP_BG_TOP >> 8) & 0xFF;
-        uint32_t b1 = DESKTOP_BG_TOP & 0xFF;
+        int32_t r1 = (DESKTOP_BG_TOP >> 16) & 0xFF;
+        int32_t g1 = (DESKTOP_BG_TOP >> 8) & 0xFF;
+        int32_t b1 = DESKTOP_BG_TOP & 0xFF;
 
-        uint32_t r2 = (DESKTOP_BG_BOTTOM >> 16) & 0xFF;
-        uint32_t g2 = (DESKTOP_BG_BOTTOM >> 8) & 0xFF;
-        uint32_t b2 = DESKTOP_BG_BOTTOM & 0xFF;
+        int32_t r2 = (DESKTOP_BG_BOTTOM >> 16) & 0xFF;
+        int32_t g2 = (DESKTOP_BG_BOTTOM >> 8) & 0xFF;
+        int32_t b2 = DESKTOP_BG_BOTTOM & 0xFF;
 
-        uint32_t r = r1 + (r2 - r1) * y / height;
-        uint32_t g = g1 + (g2 - g1) * y / height;
-        uint32_t b = b1 + (b2 - b1) * y / height;
+        int32_t r = r1 + (r2 - r1) * (int32_t)y / (int32_t)height;
+        int32_t g = g1 + (g2 - g1) * (int32_t)y / (int32_t)height;
+        int32_t b = b1 + (b2 - b1) * (int32_t)y / (int32_t)height;
 
-        uint32_t color = 0xFF000000 | (r << 16) | (g << 8) | b;
+        uint32_t color = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 
         fb_fill_rect(0, y, FB_WIDTH, 1, color);
     }
