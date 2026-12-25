@@ -7,497 +7,193 @@
 #include <aeos/fs_persist.h>
 #include <aeos/vfs.h>
 #include <aeos/ramfs.h>
-#include <aeos/heap.h>
 #include <aeos/kprintf.h>
 #include <aeos/string.h>
-#include <aeos/pflash.h>
 #include <aeos/semihosting.h>
 
-/* Default filename for persistent storage on host */
-#define FS_IMAGE_FILENAME "aeos_fs.img"
+/* No path reaches further down than this, and it keeps a made-up image from
+ * using up the stack. */
+#define MAX_DEPTH (MAX_PATH_LEN / 2)
 
-/* Persistent storage buffer (allocated at fixed address) */
-static char fs_storage[FS_IMAGE_MAX_SIZE] __attribute__((aligned(4096)));
+static char storage[FS_IMAGE_MAX_SIZE];
 
-/**
- * Recursively serialize an inode and its children
- */
-static ssize_t serialize_inode(vfs_inode_t *inode, void *buffer, size_t buffer_size,
-                                size_t *offset, uint64_t parent_ino, const char *name)
+typedef struct {
+    char *data;
+    size_t size;
+    size_t at;
+} image_t;
+
+/* ============================================================================
+ * Saving
+ * ============================================================================ */
+
+static bool save_inode(image_t *image, const vfs_inode_t *inode, const char *name,
+                       uint64_t parent_ino)
 {
-    fs_inode_entry_t entry;
-    ramfs_inode_t *ramfs_data;
-    ramfs_dirent_t *child;
-    size_t entry_offset;
-    size_t data_offset;
+    const ramfs_inode_t *contents = inode->fs_data;
+    size_t bytes = inode->size;
+    fs_inode_entry_t entry = {
+        .ino = inode->ino,
+        .type = inode->type,
+        .mode = inode->mode,
+        .size = bytes,
+        .parent_ino = parent_ino,
+        .data_offset = bytes > 0 ? (uint32_t)(image->at + sizeof(entry)) : 0,
+        .num_children = (uint32_t)contents->num_entries,
+    };
 
-    klog_debug("serialize_inode: inode=%p name='%s' offset=%u", (void *)inode, name, (uint32_t)*offset);
-
-    if (*offset + sizeof(fs_inode_entry_t) > buffer_size) {
-        klog_error("Buffer too small for inode entry");
-        return -1;
+    if (image->size - image->at < sizeof(entry) + bytes) {
+        return false;
     }
+    strcpy(entry.name, name);
+    memcpy(image->data + image->at, &entry, sizeof(entry));
+    image->at += sizeof(entry);
+    memcpy(image->data + image->at, contents->data, bytes);
+    image->at += bytes;
 
-    /* Prepare inode entry */
-    klog_debug("serialize_inode: preparing entry");
-    entry.ino = inode->ino;
-    klog_debug("serialize_inode: set ino=%llu", entry.ino);
-    entry.type = inode->type;
-    klog_debug("serialize_inode: set type=%u", entry.type);
-    entry.mode = inode->mode;
-    klog_debug("serialize_inode: set mode=%u", entry.mode);
-    entry.size = inode->size;
-    klog_debug("serialize_inode: set size=%llu", entry.size);
-    entry.parent_ino = parent_ino;
-    klog_debug("serialize_inode: set parent_ino=%llu", parent_ino);
-
-    /* Manual string copy to avoid potential strncpy issues */
-    klog_debug("serialize_inode: copying name '%s'", name);
-    {
-        size_t i;
-        for (i = 0; i < sizeof(entry.name) - 1 && name[i] != '\0'; i++) {
-            entry.name[i] = name[i];
+    for (ramfs_dirent_t *child = contents->entries; child != NULL; child = child->next) {
+        if (!save_inode(image, child->inode, child->name, inode->ino)) {
+            return false;
         }
-        entry.name[i] = '\0';
     }
-    klog_debug("serialize_inode: name copied");
-
-    entry.data_offset = 0;
-    entry.num_children = 0;
-    klog_debug("serialize_inode: entry prepared");
-
-    klog_debug("serialize_inode: getting fs_data");
-    ramfs_data = (ramfs_inode_t *)inode->fs_data;
-    klog_debug("serialize_inode: ramfs_data=%p", (void *)ramfs_data);
-
-    /* If it's a file with data, save data offset */
-    if (inode->type == VFS_FILE_REGULAR && ramfs_data->data != NULL && inode->size > 0) {
-        klog_debug("serialize_inode: file with data, size=%llu", inode->size);
-        /* Reserve space for entry first */
-        entry_offset = *offset;
-        *offset += sizeof(fs_inode_entry_t);
-
-        /* Write file data */
-        data_offset = *offset;
-        if (*offset + inode->size > buffer_size) {
-            klog_error("Buffer too small for file data");
-            return -1;
-        }
-
-        klog_debug("serialize_inode: copying file data");
-        memcpy((char *)buffer + *offset, ramfs_data->data, inode->size);
-        *offset += inode->size;
-
-        entry.data_offset = (uint32_t)data_offset;
-
-        /* Write entry */
-        klog_debug("serialize_inode: writing file entry");
-        memcpy((char *)buffer + entry_offset, &entry, sizeof(entry));
-    } else if (inode->type == VFS_FILE_DIRECTORY) {
-        klog_debug("serialize_inode: directory with %u children", (uint32_t)ramfs_data->num_entries);
-        /* For directories, count children */
-        entry.num_children = (uint32_t)ramfs_data->num_entries;
-
-        /* Write entry */
-        entry_offset = *offset;
-        klog_debug("serialize_inode: writing directory entry");
-        memcpy((char *)buffer + *offset, &entry, sizeof(entry));
-        *offset += sizeof(fs_inode_entry_t);
-
-        /* Recursively serialize children */
-        klog_debug("serialize_inode: serializing children");
-        child = ramfs_data->entries;
-        while (child != NULL) {
-            klog_debug("serialize_inode: serializing child '%s'", child->name);
-            ssize_t ret = serialize_inode(child->inode, buffer, buffer_size, offset,
-                                          inode->ino, child->name);
-            if (ret < 0) {
-                return ret;
-            }
-            child = child->next;
-        }
-    } else {
-        /* Empty file or other type */
-        klog_debug("serialize_inode: empty file or other type");
-        memcpy((char *)buffer + *offset, &entry, sizeof(entry));
-        *offset += sizeof(fs_inode_entry_t);
-    }
-
-    klog_debug("serialize_inode: done for '%s'", name);
-    return 0;
+    return true;
 }
 
-/**
- * Save filesystem to memory buffer
- */
 ssize_t fs_save(vfs_filesystem_t *fs, void *buffer, size_t buffer_size)
 {
-    fs_image_header_t header;
-    size_t offset;
+    fs_image_header_t header = { .magic = FS_MAGIC, .version = FS_VERSION };
+    image_t image = { buffer, buffer_size, sizeof(header) };
 
-    if (fs == NULL || buffer == NULL || buffer_size < sizeof(header)) {
-        klog_error("Invalid parameters for fs_save");
+    if (buffer_size < sizeof(header) || !save_inode(&image, fs->root, "/", 0)) {
         return -1;
     }
-
-    klog_info("Saving filesystem...");
-
-    /* Prepare header */
-    header.magic = FS_MAGIC;
-    header.version = FS_VERSION;
-    /* Timestamp is always 0: there is no RTC driver and `timer_get_uptime_ms`
-     * resets every boot, so a real wall-clock here would lie. Bump
-     * FS_VERSION if you ever add a real clock and want to repurpose the
-     * field. */
-    header.timestamp = 0;
-    header.num_inodes = 0;  /* Will be calculated during serialization */
-    header.data_size = 0;
-
-    /* Write header */
-    offset = 0;
-    klog_debug("Writing header at offset %u", (uint32_t)offset);
-    memcpy((char *)buffer + offset, &header, sizeof(header));
-    offset += sizeof(header);
-    klog_debug("Header written, offset now %u", (uint32_t)offset);
-
-    /* Serialize filesystem tree starting from root */
-    if (fs->root != NULL) {
-        klog_debug("Serializing root inode at %p", (void *)fs->root);
-        ssize_t ret = serialize_inode(fs->root, buffer, buffer_size, &offset, 0, "/");
-        if (ret < 0) {
-            klog_error("Failed to serialize filesystem");
-            return ret;
-        }
-    }
-
-    /* Update header with final size */
-    header.data_size = (uint32_t)(offset - sizeof(header));
+    header.data_size = (uint32_t)(image.at - sizeof(header));
     memcpy(buffer, &header, sizeof(header));
-
-    klog_info("Filesystem saved (%u bytes)", (uint32_t)offset);
-    return (ssize_t)offset;
+    return (ssize_t)image.at;
 }
 
-/**
- * Recursively deserialize inodes
- */
-static int deserialize_inodes(vfs_filesystem_t *fs, const void *buffer, size_t buffer_size,
-                               size_t *offset, vfs_inode_t *parent, uint32_t num_entries)
-{
-    uint32_t i;
-    fs_inode_entry_t entry;
-    vfs_inode_t *inode;
-    ramfs_inode_t *ramfs_data;
-    ramfs_dirent_t *dir_entry;
-    ramfs_inode_t *parent_data;
-
-    for (i = 0; i < num_entries; i++) {
-        /* Read entry */
-        if (*offset + sizeof(entry) > buffer_size) {
-            klog_error("Buffer underrun reading inode entry");
-            return -1;
-        }
-
-        memcpy(&entry, (const char *)buffer + *offset, sizeof(entry));
-        *offset += sizeof(entry);
-
-        /* Create inode */
-        inode = (vfs_inode_t *)kmalloc(sizeof(vfs_inode_t));
-        if (inode == NULL) {
-            klog_error("Failed to allocate inode");
-            return -1;
-        }
-
-        ramfs_data = (ramfs_inode_t *)kmalloc(sizeof(ramfs_inode_t));
-        if (ramfs_data == NULL) {
-            kfree(inode);
-            klog_error("Failed to allocate ramfs data");
-            return -1;
-        }
-
-        /* Initialize inode */
-        inode->ino = entry.ino;
-        inode->type = (vfs_file_type_t)entry.type;
-        inode->mode = entry.mode;
-        inode->size = entry.size;
-        inode->blocks = 0;
-        inode->atime = 0;
-        inode->mtime = 0;
-        inode->ctime = 0;
-        inode->nlinks = 1;
-        inode->refcount = 1;  /* Directory entry holds the first reference */
-        inode->uid = 0;
-        inode->gid = 0;
-        inode->fs_data = ramfs_data;
-        inode->fs = fs;
-
-        /* Initialize ramfs data */
-        ramfs_data->data = NULL;
-        ramfs_data->data_size = 0;
-        ramfs_data->entries = NULL;
-        ramfs_data->num_entries = 0;
-
-        /* Load file data if present */
-        if (inode->type == VFS_FILE_REGULAR && entry.data_offset > 0 && entry.size > 0) {
-            ramfs_data->data = (char *)kmalloc(entry.size);
-            if (ramfs_data->data == NULL) {
-                kfree(ramfs_data);
-                kfree(inode);
-                klog_error("Failed to allocate file data");
-                return -1;
-            }
-
-            if (entry.data_offset + entry.size > buffer_size) {
-                kfree(ramfs_data->data);
-                kfree(ramfs_data);
-                kfree(inode);
-                klog_error("Invalid data offset");
-                return -1;
-            }
-
-            memcpy(ramfs_data->data, (const char *)buffer + entry.data_offset, entry.size);
-            ramfs_data->data_size = entry.size;
-
-            /* Advance offset past the file data */
-            *offset = (size_t)entry.data_offset + (size_t)entry.size;
-        }
-
-        /* Add to parent directory if not root */
-        if (parent != NULL) {
-            parent_data = (ramfs_inode_t *)parent->fs_data;
-
-            dir_entry = (ramfs_dirent_t *)kmalloc(sizeof(ramfs_dirent_t));
-            if (dir_entry == NULL) {
-                if (ramfs_data->data != NULL) {
-                    kfree(ramfs_data->data);
-                }
-                kfree(ramfs_data);
-                kfree(inode);
-                klog_error("Failed to allocate directory entry");
-                return -1;
-            }
-
-            strncpy(dir_entry->name, entry.name, sizeof(dir_entry->name) - 1);
-            dir_entry->name[sizeof(dir_entry->name) - 1] = '\0';
-            dir_entry->inode = inode;
-            dir_entry->next = parent_data->entries;
-
-            parent_data->entries = dir_entry;
-            parent_data->num_entries++;
-        } else {
-            /* This is the root inode */
-            fs->root = inode;
-        }
-
-        klog_debug("Loaded inode %llu: %s (type=%d, size=%llu)",
-                   inode->ino, entry.name, inode->type, inode->size);
-
-        /* Recursively load children if directory */
-        if (inode->type == VFS_FILE_DIRECTORY && entry.num_children > 0) {
-            int ret = deserialize_inodes(fs, buffer, buffer_size, offset,
-                                         inode, entry.num_children);
-            if (ret < 0) {
-                return ret;
-            }
-        }
-    }
-
-    return 0;
-}
-
-/**
- * Load filesystem from memory buffer
- */
-int fs_load(vfs_filesystem_t *fs, const void *buffer, size_t buffer_size)
-{
-    fs_image_header_t header;
-    size_t offset;
-
-    if (fs == NULL || buffer == NULL || buffer_size < sizeof(header)) {
-        klog_error("Invalid parameters for fs_load");
-        return -1;
-    }
-
-    /* Read header */
-    memcpy(&header, buffer, sizeof(header));
-
-    /* Validate header */
-    if (header.magic != FS_MAGIC) {
-        klog_debug("Invalid filesystem magic (expected 0x%x, got 0x%x)",
-                   FS_MAGIC, header.magic);
-        return -1;
-    }
-
-    if (header.version != FS_VERSION) {
-        klog_warn("Filesystem version mismatch (expected %u, got %u)",
-                  FS_VERSION, header.version);
-        return -1;
-    }
-
-    klog_info("Loading filesystem (version %u, %u bytes)...",
-              header.version, header.data_size);
-
-    offset = sizeof(header);
-
-    /* Deserialize the root inode and its children */
-    int ret = deserialize_inodes(fs, buffer, buffer_size, &offset, NULL, 1);
-    if (ret < 0) {
-        klog_error("Failed to deserialize filesystem");
-        return ret;
-    }
-
-    klog_info("Filesystem loaded successfully");
-    return 0;
-}
-
-/**
- * Get persistent storage buffer
- */
-void *fs_get_storage_buffer(void)
-{
-    return fs_storage;
-}
-
-/**
- * Get persistent storage size
- */
-size_t fs_get_storage_size(void)
-{
-    return FS_IMAGE_MAX_SIZE;
-}
-
-/**
- * Save filesystem to disk via semihosting
- * Writes filesystem image to host file system
- */
 int fs_save_to_disk(vfs_filesystem_t *fs)
 {
-    void *buffer;
-    size_t buffer_size;
-    ssize_t bytes_saved;
-    int host_fd;
-    size_t not_written;
-
-    klog_info("Saving filesystem via semihosting...");
-
-    /* Check if semihosting is available */
     if (!semihost_available()) {
-        klog_warn("Semihosting not available - cannot save to host");
-        klog_info("Start QEMU with: -semihosting-config enable=on,target=native");
+        klog_warn("QEMU runs without semihosting, so files can't be saved");
         return -1;
     }
 
-    /* Get storage buffer */
-    buffer = fs_get_storage_buffer();
-    buffer_size = fs_get_storage_size();
-
-    /* Save to memory buffer first */
-    bytes_saved = fs_save(fs, buffer, buffer_size);
-    if (bytes_saved < 0) {
-        klog_error("Failed to save filesystem to buffer");
+    ssize_t length = fs_save(fs, storage, sizeof(storage));
+    if (length < 0) {
+        klog_error("The files don't fit in a %u KB image", (uint32_t)(sizeof(storage) / 1024));
         return -1;
     }
 
-    klog_debug("Writing %d bytes to host file '%s'", (int)bytes_saved, FS_IMAGE_FILENAME);
-
-    /* Open host file for writing (create/truncate) */
-    host_fd = semihost_open(FS_IMAGE_FILENAME, SEMIHOST_OPEN_WB);
-    if (host_fd < 0) {
-        klog_error("Failed to open host file for writing");
+    int fd = semihost_open(FS_IMAGE_FILENAME, SEMIHOST_OPEN_WB);
+    if (fd < 0) {
+        klog_error("Can't write %s on the host", FS_IMAGE_FILENAME);
         return -1;
     }
-
-    /* Write data to host file */
-    not_written = semihost_write(host_fd, buffer, (size_t)bytes_saved);
-    if (not_written != 0) {
-        klog_error("Failed to write to host file (%u bytes not written)", (uint32_t)not_written);
-        semihost_close(host_fd);
+    size_t left = semihost_write(fd, storage, (size_t)length);
+    semihost_close(fd);
+    if (left != 0) {
+        klog_error("%s on the host is short by %u bytes", FS_IMAGE_FILENAME, (uint32_t)left);
         return -1;
     }
-
-    /* Close file */
-    semihost_close(host_fd);
-
-    klog_info("Filesystem saved to '%s' (%d bytes)", FS_IMAGE_FILENAME, (int)bytes_saved);
     return 0;
 }
 
-/**
- * Load filesystem from disk via semihosting
- * Reads filesystem image from host file system
- */
+/* ============================================================================
+ * Loading
+ *
+ * The image comes from outside the kernel, so every number and name in it is
+ * checked before it's used.
+ * ============================================================================ */
+
+static bool read_entry(image_t *image, fs_inode_entry_t *entry)
+{
+    if (image->size - image->at < sizeof(*entry)) {
+        return false;
+    }
+    memcpy(entry, image->data + image->at, sizeof(*entry));
+    image->at += sizeof(*entry);
+    return entry->type == VFS_FILE_REGULAR || entry->type == VFS_FILE_DIRECTORY;
+}
+
+static bool valid_name(const char name[MAX_FILENAME_LEN])
+{
+    size_t length = 0;
+
+    while (length < MAX_FILENAME_LEN && name[length] != '\0' && name[length] != '/') {
+        length++;
+    }
+    return length > 0 && length < MAX_FILENAME_LEN && name[length] == '\0';
+}
+
+static bool load_children(image_t *image, vfs_inode_t *dir, uint32_t count, uint32_t depth)
+{
+    const vfs_fs_ops_t *ops = dir->fs->ops;
+    fs_inode_entry_t entry;
+    vfs_inode_t *inode;
+
+    if (depth > MAX_DEPTH) {
+        return false;
+    }
+    for (; count > 0; count--) {
+        if (!read_entry(image, &entry) || !valid_name(entry.name) ||
+            ops->inode_create(dir, entry.name, entry.type, entry.mode) < 0 ||
+            ops->inode_lookup(dir, entry.name, &inode) < 0) {
+            return false;
+        }
+        if (entry.type == VFS_FILE_DIRECTORY) {
+            if (!load_children(image, inode, entry.num_children, depth + 1)) {
+                return false;
+            }
+        } else if (entry.size > 0) {
+            if (entry.data_offset != image->at || entry.size > image->size - image->at ||
+                ops->file_write(inode, image->data + image->at, entry.size, 0) < 0) {
+                return false;
+            }
+            image->at += entry.size;
+        }
+    }
+    return true;
+}
+
+int fs_load(vfs_filesystem_t *fs, const void *buffer, size_t buffer_size)
+{
+    image_t image = { (char *)buffer, buffer_size, sizeof(fs_image_header_t) };
+    fs_image_header_t header;
+    fs_inode_entry_t root;
+
+    if (buffer_size < sizeof(header)) {
+        return -1;
+    }
+    memcpy(&header, buffer, sizeof(header));
+    if (header.magic != FS_MAGIC || header.version != FS_VERSION ||
+        !read_entry(&image, &root) || root.type != VFS_FILE_DIRECTORY) {
+        return -1;
+    }
+    return load_children(&image, fs->root, root.num_children, 1) ? 0 : -1;
+}
+
 int fs_load_from_disk(vfs_filesystem_t *fs)
 {
-    void *buffer;
-    size_t buffer_size;
-    int ret;
-    int host_fd;
-    ssize_t file_len;
-    size_t not_read;
-    fs_image_header_t *header;
-
-    klog_info("Loading filesystem via semihosting...");
-
-    /* Check if semihosting is available */
-    if (!semihost_available()) {
-        klog_info("Semihosting not available - starting with fresh filesystem");
+    int fd = semihost_open(FS_IMAGE_FILENAME, SEMIHOST_OPEN_RB);
+    if (fd < 0) {
+        klog_info("No %s on the host, so the filesystem starts empty", FS_IMAGE_FILENAME);
         return -1;
     }
 
-    /* Get storage buffer */
-    buffer = fs_get_storage_buffer();
-    buffer_size = fs_get_storage_size();
-
-    /* Try to open host file for reading */
-    host_fd = semihost_open(FS_IMAGE_FILENAME, SEMIHOST_OPEN_RB);
-    if (host_fd < 0) {
-        klog_info("No saved filesystem found on host ('%s')", FS_IMAGE_FILENAME);
+    ssize_t length = semihost_flen(fd);
+    bool read = length > 0 && (size_t)length <= sizeof(storage) &&
+                semihost_read(fd, storage, (size_t)length) == 0;
+    semihost_close(fd);
+    if (!read) {
+        klog_error("Can't read %s from the host", FS_IMAGE_FILENAME);
         return -1;
     }
-
-    /* Get file length */
-    file_len = semihost_flen(host_fd);
-    if (file_len <= 0) {
-        klog_warn("Host file is empty or error reading length");
-        semihost_close(host_fd);
+    if (fs_load(fs, storage, (size_t)length) < 0) {
+        klog_error("%s is damaged. Only the files before the damage are here", FS_IMAGE_FILENAME);
         return -1;
     }
-
-    if ((size_t)file_len > buffer_size) {
-        klog_error("Host file too large (%d bytes, max %u)", (int)file_len, (uint32_t)buffer_size);
-        semihost_close(host_fd);
-        return -1;
-    }
-
-    klog_debug("Reading %d bytes from host file", (int)file_len);
-
-    /* Read file into buffer */
-    not_read = semihost_read(host_fd, buffer, (size_t)file_len);
-    if (not_read != 0) {
-        klog_error("Failed to read host file (%u bytes not read)", (uint32_t)not_read);
-        semihost_close(host_fd);
-        return -1;
-    }
-
-    semihost_close(host_fd);
-
-    /* Validate header */
-    header = (fs_image_header_t *)buffer;
-    if (header->magic != FS_MAGIC) {
-        klog_warn("Invalid filesystem image (bad magic: 0x%x)", header->magic);
-        return -1;
-    }
-
-    klog_debug("Found filesystem: version %u, %u bytes data", header->version, header->data_size);
-
-    /* Load from buffer into filesystem */
-    ret = fs_load(fs, buffer, buffer_size);
-    if (ret < 0) {
-        klog_error("Failed to deserialize filesystem");
-        return -1;
-    }
-
-    klog_info("Filesystem loaded from '%s' successfully", FS_IMAGE_FILENAME);
+    klog_info("Loaded %s (%d bytes)", FS_IMAGE_FILENAME, (int)length);
     return 0;
 }
 
