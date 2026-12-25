@@ -7,22 +7,11 @@
 #ifndef AEOS_APPS_SETTINGS_H
 #define AEOS_APPS_SETTINGS_H
 
-#include <aeos/types.h>
 #include <aeos/window.h>
 
-/* Settings app state */
-typedef struct {
-    window_t *window;
-} settings_t;
-
 /**
- * Create and show settings window
+ * Open the window. Returns NULL when there is no memory.
  */
-settings_t *settings_create(void);
-
-/**
- * Destroy settings window
- */
-void settings_destroy(settings_t *settings);
+window_t *settings_create(void);
 
 #endif /* AEOS_APPS_SETTINGS_H */
