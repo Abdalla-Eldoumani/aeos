@@ -8,9 +8,11 @@
 #include <aeos/gic.h>
 #include <aeos/kprintf.h>
 #include <aeos/lines.h>
+#include <aeos/panic.h>
 #include <aeos/process.h>
 #include <aeos/symbols.h>
 #include <aeos/stack_guard.h>
+#include <aeos/string.h>
 #include <aeos/types.h>
 
 /* hlt #0xF000, the instruction a semihosting call is made with. */
@@ -35,20 +37,19 @@ uint64_t get_fault_address(void)
     return far;
 }
 
-static void print_exception_class(uint32_t ec)
+static const char *class_name(uint32_t ec)
 {
     switch (ec) {
-        case EC_UNKNOWN: kprintf("Unknown"); break;
-        case 0x01: kprintf("WFI/WFE"); break;
-        case EC_SVC64: kprintf("SVC (AArch64)"); break;
-        case EC_IABT_LOWER: kprintf("Instruction Abort (lower EL)"); break;
-        case 0x21: kprintf("Instruction Abort (same EL)"); break;
-        case 0x22: kprintf("PC Alignment"); break;
-        case EC_DABT_LOWER: kprintf("Data Abort (lower EL)"); break;
-        case 0x25: kprintf("Data Abort (same EL)"); break;
-        case 0x26: kprintf("SP Alignment"); break;
-        case 0x3C: kprintf("BRK instruction"); break;
-        default: kprintf("EC=0x%x", ec); break;
+        case 0x01: return "WFI/WFE";
+        case EC_SVC64: return "SVC (AArch64)";
+        case EC_IABT_LOWER: return "Instruction Abort (lower EL)";
+        case 0x21: return "Instruction Abort (same EL)";
+        case 0x22: return "PC Alignment";
+        case EC_DABT_LOWER: return "Data Abort (lower EL)";
+        case 0x25: return "Data Abort (same EL)";
+        case 0x26: return "SP Alignment";
+        case 0x3C: return "BRK instruction";
+        default: return "Unknown";
     }
 }
 
@@ -84,13 +85,10 @@ void handle_exception(uint32_t source, uint32_t type, cpu_context_t *context)
         case EXC_FROM_LOWER_A32:   kprintf("Lower EL (AArch32)\n"); break;
     }
 
-    kprintf("Class: ");
-    print_exception_class(exception_class(esr));
-    kprintf("\n");
-
-    if (process_current() != NULL) {
-        kprintf("Thread: %s\n", process_current()->name);
-    }
+    const char *class = class_name(exception_class(esr));
+    const char *thread = process_current() != NULL ? process_current()->name : "none yet";
+    kprintf("Class: %s (0x%x)\n", class, exception_class(esr));
+    kprintf("Thread: %s\n", thread);
 
     kprintf("PC:     %p\n", (void *)context->pc);
     kprintf("SP:     %p\n", (void *)context->sp);
@@ -109,12 +107,11 @@ void handle_exception(uint32_t source, uint32_t type, cpu_context_t *context)
     kprintf("===========================\n");
     klog_fatal("Unhandled exception - system halted");
 
-    /* Relative to where QEMU was started, so build/ in the repo. */
-    crash_dump_save("build/crash.log");
-
-    while (1) {
-        __asm__ volatile("wfi");
-    }
+    char what[64];
+    char where[128];
+    snprintf(what, sizeof(what), "%s, address %p", class, (void *)far);
+    snprintf(where, sizeof(where), "in %s (%s), thread %s", pc_name, pc_line, thread);
+    panic(what, where);
 }
 
 /* Synchronous exceptions from the kernel itself. */
