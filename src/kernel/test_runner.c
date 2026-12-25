@@ -943,7 +943,12 @@ static const char *shell_parses_lines(void)
         return "the words are wrong";
     }
     shell_parse(blank, &argc, argv);
-    return argc == 0 ? NULL : "a blank line has words";
+    if (argc != 0) {
+        return "a blank line has words";
+    }
+    return strcmp(output_of("echo 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20"),
+                  "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20\n") == 0 ? NULL
+           : "a long line loses its end";
 }
 
 /* help prints a couple of kilobytes, and this is its last line. */
