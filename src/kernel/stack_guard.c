@@ -6,6 +6,8 @@
 
 #include <aeos/stack_guard.h>
 #include <aeos/kprintf.h>
+#include <aeos/panic.h>
+#include <aeos/string.h>
 #include <aeos/symbols.h>
 
 bool stack_guard_intact(const void *stack_base)
@@ -19,17 +21,14 @@ void stack_guard_check(const process_t *proc, uint64_t pc)
         return;
     }
 
-    __asm__ volatile("msr DAIFSet, #0xF" ::: "memory");
-    klog_fatal("stack overflow in thread '%s'", proc->name);
+    char what[64];
+    char where[96] = "";
+    snprintf(what, sizeof(what), "Stack overflow in thread %s", proc->name);
     if (pc != 0) {
-        char name[96];
-        symbol_lookup(pc, name, sizeof(name));
-        klog_fatal("at %p, %s", (void *)pc, name);
+        symbol_lookup(pc, where, sizeof(where));
     }
-
-    while (1) {
-        __asm__ volatile("wfi");
-    }
+    klog_fatal("%s %s", what, where);
+    panic(what, where);
 }
 
 /* ============================================================================
