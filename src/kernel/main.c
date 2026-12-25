@@ -134,7 +134,7 @@ void kernel_main(void)
     write_program("/hello", _binary_hello_elf_start, _binary_hello_elf_end);
     write_program("/crash", _binary_crash_elf_start, _binary_crash_elf_end);
     write_program("/loop", _binary_loop_elf_start, _binary_loop_elf_end);
-    shell_init();
+    history_load();
 
 #ifdef TEST_BUILD
     run_tests();
