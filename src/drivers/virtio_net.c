@@ -10,7 +10,6 @@
 
 #include <aeos/virtio_net.h>
 #include <aeos/virtio.h>
-#include <aeos/virtio_gpu.h>   /* VIRTIO_MMIO_BASE / VIRTIO_MMIO_SIZE / VIRTIO_MMIO_COUNT */
 #include <aeos/spinlock.h>
 #include <aeos/kprintf.h>
 #include <aeos/heap.h>
@@ -153,11 +152,10 @@ int virtio_net_init(void)
     net_mmio = 0;
     net_initialized = false;
 
-    /* Which slot it is in depends on the other -device flags. */
     for (i = 0; i < VIRTIO_MMIO_COUNT; i++) {
         uint64_t addr = VIRTIO_MMIO_BASE + ((uint64_t)i * VIRTIO_MMIO_SIZE);
         volatile uint32_t *mmio = (volatile uint32_t *)addr;
-        if (virtio_mmio_read32(mmio, VIRTIO_MMIO_MAGIC) != 0x74726976) {
+        if (virtio_mmio_read32(mmio, VIRTIO_MMIO_MAGIC) != VIRTIO_MAGIC) {
             continue;
         }
         if (virtio_mmio_read32(mmio, VIRTIO_MMIO_DEVICE_ID) == VIRTIO_ID_NETWORK) {
