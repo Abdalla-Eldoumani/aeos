@@ -44,33 +44,42 @@ include(`src/boot/macros.m4')
 context_switch:
     /* Save current process context (from = x0) */
     /* We only save callee-saved registers per ARM64 ABI */
-    stp x19, x20, [x0, #0x18]   /* Save x19, x20 */
-    stp x21, x22, [x0, #0x28]   /* Save x21, x22 */
-    stp x23, x24, [x0, #0x38]   /* Save x23, x24 */
-    stp x25, x26, [x0, #0x48]   /* Save x25, x26 */
-    stp x27, x28, [x0, #0x58]   /* Save x27, x28 */
-    stp x29, x30, [x0, #0x68]   /* Save x29 (FP), x30 (LR) */
+    stp x19, x20, [x0, #0x30]   /* Save x19, x20 */
+    stp x21, x22, [x0, #0x40]   /* Save x21, x22 */
+    stp x23, x24, [x0, #0x50]   /* Save x23, x24 */
+    stp x25, x26, [x0, #0x60]   /* Save x25, x26 */
+    stp x27, x28, [x0, #0x70]   /* Save x27, x28 */
+    stp x29, x30, [x0, #0x80]   /* Save x29 (FP), x30 (LR) */
 
     /* Save current stack pointer */
     mov x2, sp
-    str x2, [x0, #0x78]         /* Save SP */
+    str x2, [x0, #0x90]         /* Save SP */
 
     /* Restore next process context (to = x1) */
-    ldp x19, x20, [x1, #0x18]   /* Restore x19, x20 */
-    ldp x21, x22, [x1, #0x28]   /* Restore x21, x22 */
-    ldp x23, x24, [x1, #0x38]   /* Restore x23, x24 */
-    ldp x25, x26, [x1, #0x48]   /* Restore x25, x26 */
-    ldp x27, x28, [x1, #0x58]   /* Restore x27, x28 */
-    ldp x29, x30, [x1, #0x68]   /* Restore x29 (FP), x30 (LR) */
+    ldp x19, x20, [x1, #0x30]   /* Restore x19, x20 */
+    ldp x21, x22, [x1, #0x40]   /* Restore x21, x22 */
+    ldp x23, x24, [x1, #0x50]   /* Restore x23, x24 */
+    ldp x25, x26, [x1, #0x60]   /* Restore x25, x26 */
+    ldp x27, x28, [x1, #0x70]   /* Restore x27, x28 */
+    ldp x29, x30, [x1, #0x80]   /* Restore x29 (FP), x30 (LR) */
 
     /* Restore next process's stack pointer */
-    ldr x2, [x1, #0x78]         /* Load SP */
+    ldr x2, [x1, #0x90]         /* Load SP */
     mov sp, x2
 
     /* Return to next process */
     /* This will return to wherever the next process was when it called yield() */
     /* or to the process entry point if this is the first time it's being run */
     ret
+
+/* First code a new thread runs: context_switch "returns" here with the entry
+ * point in x19. Interrupts are masked because the switch may have happened in
+ * the timer handler. */
+    .global thread_start
+thread_start:
+    msr daifclr, #3
+    blr x19
+    bl process_exit
 
 /* ============================================================================
  * End of context.asm
