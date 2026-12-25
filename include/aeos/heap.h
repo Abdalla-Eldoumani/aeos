@@ -69,9 +69,4 @@ typedef struct {
  */
 void heap_get_stats(heap_stats_t *stats);
 
-/**
- * Print heap state for debugging
- */
-void heap_dump_state(void);
-
 #endif /* AEOS_HEAP_H */
