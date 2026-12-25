@@ -14,9 +14,7 @@
 #include <aeos/pmm.h>
 #include <aeos/heap.h>
 #include <aeos/interrupts.h>
-#include <aeos/framebuffer.h>
 #include <aeos/vfs.h>
-#include <aeos/ramfs.h>
 #include <aeos/fs_persist.h>
 #include <aeos/semihosting.h>
 #include <aeos/timer.h>
@@ -26,61 +24,118 @@
 #include <aeos/net.h>
 #include <aeos/virtio_net.h>
 
-/* ANSI escape color codes for terminal output */
 #define ANSI_RESET     "\033[0m"
 #define ANSI_RED       "\033[31m"
 #define ANSI_GREEN     "\033[32m"
 #define ANSI_YELLOW    "\033[33m"
 #define ANSI_BLUE      "\033[34m"
-#define ANSI_MAGENTA   "\033[35m"
 #define ANSI_CYAN      "\033[36m"
-#define ANSI_BOLD      "\033[1m"
 
-/* Shell prompt with color */
 #define PROMPT ANSI_GREEN "AEOS" ANSI_RESET "> "
-#define PROMPT_LEN 6  /* Visible length without escape codes */
 
-/* Command history settings */
+/* ============================================================================
+ * Command history
+ * ============================================================================ */
 #define HISTORY_SIZE    32
 #define HISTORY_LINE_LEN SHELL_MAX_LINE
 
-/* Persistent-history blob identity. A distinct 32-bit magic (NOT FS_MAGIC, so a
- * filesystem image can never be mistaken for a history image) and a format
- * version so a future layout change rejects a stale file cleanly. 'AEHS'. */
-#define HIST_MAGIC      0x41454853u
+/* `save` keeps the history on the host too: this header, then `count` lines of
+ * `line_len` bytes, oldest first. */
+#define HIST_IMAGE_FILENAME "aeos_hist.img"
+#define HIST_MAGIC      0x41454853u     /* "AEHS" */
 #define HIST_VERSION    1u
 
-/* Host file the history ring persists to, alongside aeos_fs.img. It is the
- * shell's own small file, not part of the filesystem image. */
-#define HIST_IMAGE_FILENAME "aeos_hist.img"
-
-/* On-disk history blob header. The header is followed by `count` fixed-width
- * records of `line_len` bytes each, written oldest-first. */
 typedef struct hist_header {
-    uint32_t magic;     /* HIST_MAGIC */
-    uint32_t version;   /* HIST_VERSION */
-    uint32_t count;     /* live entries that follow (<= HISTORY_SIZE) */
-    uint32_t line_len;  /* bytes per record (== HISTORY_LINE_LEN) */
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+    uint32_t line_len;
 } hist_header_t;
 
-/* Command history circular buffer */
 static char history[HISTORY_SIZE][HISTORY_LINE_LEN];
-static int history_count = 0;      /* Total commands ever entered */
+static int history_count = 0;
 static int history_start = 0;      /* Oldest entry index */
 
-/* Serialization scratch for the history blob: the header plus the full ring.
- * File-static (about 8 KB) so it is not a large stack frame; the save/load path
- * is single-threaded on the boot/`save` path. */
-static char hist_blob[sizeof(hist_header_t) + HISTORY_SIZE * HISTORY_LINE_LEN];
+static struct {
+    hist_header_t header;
+    char lines[HISTORY_SIZE][HISTORY_LINE_LEN];
+} hist_image;
 
-/* Extended key codes for escape sequences (shell-specific, avoid editor.h conflicts) */
-#define SHELL_KEY_UP          2000
-#define SHELL_KEY_DOWN        2001
-#define SHELL_KEY_RIGHT       2002
-#define SHELL_KEY_LEFT        2003
-#define SHELL_KEY_HOME        2004
-#define SHELL_KEY_END         2005
-#define SHELL_KEY_DELETE      2006
+void history_add(const char *cmd)
+{
+    int last = (history_start + history_count - 1) % HISTORY_SIZE;
+
+    if (cmd[0] == '\0' || (history_count > 0 && strcmp(history[last], cmd) == 0)) {
+        return;
+    }
+    if (history_count < HISTORY_SIZE) {
+        history_count++;
+    } else {
+        history_start = (history_start + 1) % HISTORY_SIZE;
+    }
+    char *line = history[(history_start + history_count - 1) % HISTORY_SIZE];
+    strncpy(line, cmd, HISTORY_LINE_LEN - 1);
+    line[HISTORY_LINE_LEN - 1] = '\0';
+}
+
+const char *history_get(int back)
+{
+    if (back < 0 || back >= history_count) {
+        return NULL;
+    }
+    return history[(history_start + history_count - 1 - back) % HISTORY_SIZE];
+}
+
+int history_save(void)
+{
+    hist_image.header = (hist_header_t){
+        .magic = HIST_MAGIC, .version = HIST_VERSION,
+        .count = (uint32_t)history_count, .line_len = HISTORY_LINE_LEN,
+    };
+    for (int i = 0; i < history_count; i++) {
+        memcpy(hist_image.lines[i], history_get(history_count - 1 - i), HISTORY_LINE_LEN);
+    }
+
+    int fd = semihost_open(HIST_IMAGE_FILENAME, SEMIHOST_OPEN_WB);
+    if (fd < 0) {
+        return -1;
+    }
+    size_t left = semihost_write(fd, &hist_image, sizeof(hist_header_t) +
+                                 (size_t)history_count * HISTORY_LINE_LEN);
+    semihost_close(fd);
+    return left == 0 ? 0 : -1;
+}
+
+/* A file that is missing, damaged or something else leaves the history empty. */
+void history_load(void)
+{
+    const hist_header_t *h = &hist_image.header;
+
+    history_count = 0;
+    history_start = 0;
+
+    int fd = semihost_open(HIST_IMAGE_FILENAME, SEMIHOST_OPEN_RB);
+    if (fd < 0) {
+        return;
+    }
+    ssize_t length = semihost_flen(fd);
+    bool read = length >= (ssize_t)sizeof(*h) && length <= (ssize_t)sizeof(hist_image) &&
+                semihost_read(fd, &hist_image, (size_t)length) == 0;
+    semihost_close(fd);
+
+    if (!read || h->magic != HIST_MAGIC || h->version != HIST_VERSION ||
+        h->line_len != HISTORY_LINE_LEN || h->count > HISTORY_SIZE ||
+        (size_t)length != sizeof(*h) + (size_t)h->count * HISTORY_LINE_LEN) {
+        klog_warn("%s isn't a history this kernel saved", HIST_IMAGE_FILENAME);
+        return;
+    }
+    memcpy(history, hist_image.lines, (size_t)h->count * HISTORY_LINE_LEN);
+    for (uint32_t i = 0; i < h->count; i++) {
+        history[i][HISTORY_LINE_LEN - 1] = '\0';
+    }
+    history_count = (int)h->count;
+    klog_info("Loaded %s (%u commands)", HIST_IMAGE_FILENAME, h->count);
+}
 
 /* Current working directory */
 static char cwd[MAX_PATH_LEN] = "/";
@@ -144,249 +199,17 @@ bool shell_has_pipe_input(void)
 }
 
 /**
- * Add command to history
- */
-static void history_add(const char *cmd)
-{
-    int idx;
-
-    /* Don't add empty commands or duplicates of last command */
-    if (cmd[0] == '\0') {
-        return;
-    }
-
-    /* Check if same as last command */
-    if (history_count > 0) {
-        int last_idx = (history_start + history_count - 1) % HISTORY_SIZE;
-        if (strcmp(history[last_idx], cmd) == 0) {
-            return;
-        }
-    }
-
-    /* Add to circular buffer */
-    if (history_count < HISTORY_SIZE) {
-        idx = history_count;
-        history_count++;
-    } else {
-        /* Buffer full, overwrite oldest */
-        idx = history_start;
-        history_start = (history_start + 1) % HISTORY_SIZE;
-    }
-
-    strncpy(history[idx], cmd, HISTORY_LINE_LEN - 1);
-    history[idx][HISTORY_LINE_LEN - 1] = '\0';
-}
-
-/**
- * Get history entry by relative index (0 = most recent)
- */
-static const char *history_get(int rel_idx)
-{
-    int count = (history_count < HISTORY_SIZE) ? history_count : HISTORY_SIZE;
-
-    if (rel_idx < 0 || rel_idx >= count) {
-        return NULL;
-    }
-
-    int idx = (history_start + count - 1 - rel_idx) % HISTORY_SIZE;
-    return history[idx];
-}
-
-/**
- * Persist the history ring to aeos_hist.img via the raw semihosting primitives.
- *
- * Writes the magic-versioned header followed by the live entries oldest-first.
- * The oldest entry is at history_start; walking forward modulo HISTORY_SIZE for
- * `count` entries yields chronological order, so a reload reconstructs the ring
- * with history_start = 0. Gated on semihost_available so a non-semihosting boot
- * is a clean no-op. A failed open/write is logged and returns -1 (never hangs);
- * cmd_save treats that as non-fatal so the FS save still reports success.
- */
-int history_save(void)
-{
-    hist_header_t *hdr;
-    uint32_t count;
-    uint32_t i;
-    size_t blob_len;
-    size_t not_written;
-    int fd;
-
-    if (!semihost_available()) {
-        klog_warn("history: semihosting unavailable - history not saved");
-        return -1;
-    }
-
-    count = (history_count < HISTORY_SIZE) ? (uint32_t)history_count : HISTORY_SIZE;
-
-    hdr = (hist_header_t *)hist_blob;
-    hdr->magic = HIST_MAGIC;
-    hdr->version = HIST_VERSION;
-    hdr->count = count;
-    hdr->line_len = HISTORY_LINE_LEN;
-
-    /* Records oldest-first: start at history_start, walk the ring forward. */
-    for (i = 0; i < count; i++) {
-        int idx = (history_start + (int)i) % HISTORY_SIZE;
-        char *rec = hist_blob + sizeof(hist_header_t) + (size_t)i * HISTORY_LINE_LEN;
-        memcpy(rec, history[idx], HISTORY_LINE_LEN);
-    }
-
-    blob_len = sizeof(hist_header_t) + (size_t)count * HISTORY_LINE_LEN;
-
-    fd = semihost_open(HIST_IMAGE_FILENAME, SEMIHOST_OPEN_WB);
-    if (fd < 0) {
-        klog_warn("history: cannot open '%s' for writing", HIST_IMAGE_FILENAME);
-        return -1;
-    }
-
-    not_written = semihost_write(fd, hist_blob, blob_len);
-    semihost_close(fd);
-    if (not_written != 0) {
-        klog_warn("history: write failed (%u bytes not written)", (uint32_t)not_written);
-        return -1;
-    }
-
-    klog_info("history: saved %u entries to '%s'", count, HIST_IMAGE_FILENAME);
-    return 0;
-}
-
-/**
- * Load the history ring from aeos_hist.img at boot, validating before trusting.
- *
- * Mirrors fs_load_from_disk's discipline: gate on semihosting, open read-only,
- * bound by the file length and the blob buffer, then validate magic + version +
- * bounds (count <= HISTORY_SIZE, line_len == HISTORY_LINE_LEN) BEFORE indexing
- * any record. Any failure (missing/foreign/malformed image) falls back to an
- * empty ring - a bad image must never hang or fault the path to the WM loop
- * (the dominant non-negotiable). The read is bounded by HISTORY_SIZE, never a
- * loop driven by an attacker-supplied count.
- */
-void history_load(void)
-{
-    hist_header_t *hdr;
-    ssize_t file_len;
-    size_t want;
-    size_t not_read;
-    uint32_t count;
-    uint32_t i;
-    int fd;
-
-    /* Start empty; every early return below leaves the ring cleared. */
-    history_count = 0;
-    history_start = 0;
-
-    if (!semihost_available()) {
-        return;
-    }
-
-    fd = semihost_open(HIST_IMAGE_FILENAME, SEMIHOST_OPEN_RB);
-    if (fd < 0) {
-        /* No saved history - the missing-file path, not an error. */
-        return;
-    }
-
-    file_len = semihost_flen(fd);
-    if (file_len <= (ssize_t)sizeof(hist_header_t) ||
-        (size_t)file_len > sizeof(hist_blob)) {
-        /* Too small to hold a header+record, or larger than the buffer. */
-        semihost_close(fd);
-        return;
-    }
-
-    not_read = semihost_read(fd, hist_blob, (size_t)file_len);
-    semihost_close(fd);
-    if (not_read != 0) {
-        return;
-    }
-
-    hdr = (hist_header_t *)hist_blob;
-    if (hdr->magic != HIST_MAGIC ||
-        hdr->version != HIST_VERSION ||
-        hdr->count > HISTORY_SIZE ||
-        hdr->line_len != HISTORY_LINE_LEN) {
-        /* Foreign or malformed image - reject to empty (Pitfall 10). */
-        klog_warn("history: ignoring foreign or malformed '%s'", HIST_IMAGE_FILENAME);
-        return;
-    }
-
-    /* The header is trusted now, but still require the file to actually hold the
-     * records it claims before reading them. */
-    count = hdr->count;
-    want = sizeof(hist_header_t) + (size_t)count * HISTORY_LINE_LEN;
-    if ((size_t)file_len < want) {
-        klog_warn("history: truncated '%s' - ignoring", HIST_IMAGE_FILENAME);
-        return;
-    }
-
-    /* Populate oldest-first into a ring that starts at 0. The bound is the
-     * validated count (<= HISTORY_SIZE), never unbounded. */
-    for (i = 0; i < count; i++) {
-        char *rec = hist_blob + sizeof(hist_header_t) + (size_t)i * HISTORY_LINE_LEN;
-        memcpy(history[i], rec, HISTORY_LINE_LEN);
-        history[i][HISTORY_LINE_LEN - 1] = '\0';  /* defensive NUL terminate */
-    }
-    history_count = (int)count;
-    history_start = 0;
-
-    klog_info("history: loaded %u entries from '%s'", count, HIST_IMAGE_FILENAME);
-}
-
-#ifdef TEST_BUILD
-/* History test seam - thin wrappers over the file-static ring so
- * test_history_persist_roundtrip can seed and inspect it. Compiled out of
- * production. */
-void shell_test_history_reset(void)
-{
-    history_count = 0;
-    history_start = 0;
-}
-
-void shell_test_history_seed(const char *line)
-{
-    history_add(line);
-}
-
-int shell_test_history_count(void)
-{
-    return (history_count < HISTORY_SIZE) ? history_count : HISTORY_SIZE;
-}
-
-const char *shell_test_history_get(int rel_idx)
-{
-    return history_get(rel_idx);
-}
-#endif /* TEST_BUILD */
-
-
-/**
- * Initialize shell
- */
-void shell_init(void)
-{
-    /* Load persisted history from aeos_hist.img if present. history_load itself
-     * starts from an empty ring and falls back to empty on a missing, foreign,
-     * or malformed image, so this both restores prior history and replaces the
-     * old unconditional clear. It is bounded and never faults the boot path. */
-    history_load();
-
-    klog_info("Shell subsystem initialized (with history)");
-}
-
-/**
  * Print shell banner
  */
 static void print_banner(void)
 {
-    kprintf("\n");
-    kprintf(ANSI_CYAN "╔════════════════════════════════════════════════════╗\n");
-    kprintf("║   " ANSI_GREEN "AEOS Interactive Shell v2.0" ANSI_CYAN "                    ║\n");
-    kprintf("║   " ANSI_RESET "Abdalla's Educational Operating System" ANSI_CYAN "         ║\n");
-    kprintf("╚════════════════════════════════════════════════════╝" ANSI_RESET "\n");
-    kprintf("\n");
-    kprintf("Type " ANSI_YELLOW "'help'" ANSI_RESET " for commands, ");
-    kprintf(ANSI_YELLOW "'history'" ANSI_RESET " to see command history\n");
-    kprintf("Use " ANSI_YELLOW "'edit'" ANSI_RESET " or " ANSI_YELLOW "'vi'" ANSI_RESET " to open the text editor\n");
-    kprintf("\n");
+    kprintf("\n" ANSI_CYAN);
+    kprintf("╔════════════════════════════════════════════════════╗\n");
+    kprintf("║   " ANSI_GREEN "%-49s" ANSI_CYAN "║\n", "AEOS shell");
+    kprintf("║   " ANSI_RESET "%-49s" ANSI_CYAN "║\n", "Abdalla's Educational Operating System");
+    kprintf("╚════════════════════════════════════════════════════╝" ANSI_RESET "\n\n");
+    kprintf(ANSI_YELLOW "help" ANSI_RESET " lists the commands. "
+            ANSI_YELLOW "exec /hello" ANSI_RESET " runs a program in user mode.\n\n");
 }
 
 /* Turn what was typed into an absolute path without "." or ".." in it. Prints
@@ -428,63 +251,66 @@ static bool resolve_path(const char *typed, char path[MAX_PATH_LEN])
     return true;
 }
 
+const char *shell_cwd(void)
+{
+    return cwd;
+}
+
 static bool is_directory(const char *path)
 {
     vfs_inode_t *inode;
     return vfs_path_lookup(path, &inode) == 0 && inode->type == VFS_FILE_DIRECTORY;
 }
 
-/**
- * Read a line with basic editing support
- * Simple version that just uses blocking UART reads
- */
+/* Take the last n characters off the screen. */
+static void rub_out(int n)
+{
+    while (n-- > 0) {
+        kprintf("\b \b");
+    }
+}
+
 int shell_readline(char *buf, int maxlen)
 {
-    int pos = 0;
-    char c;
+    int length = 0;
+    int back = -1;      /* how far back in the history this line is */
 
     while (1) {
-        c = uart_getc();
+        int key = uart_read_key();
 
-        if (c == '\r' || c == '\n') {
-            /* End of line */
-            uart_putc('\n');
-            buf[pos] = '\0';
-
-            /* Add to history if non-empty */
-            if (pos > 0) {
-                history_add(buf);
+        if (key == '\r' || key == '\n') {
+            kprintf("\n");
+            buf[length] = '\0';
+            history_add(buf);
+            return length;
+        } else if ((key == '\b' || key == 0x7F) && length > 0) {
+            rub_out(1);
+            length--;
+        } else if (key == UART_KEY_UP || key == UART_KEY_DOWN) {
+            int to = back + (key == UART_KEY_UP ? 1 : -1);
+            const char *line = to == -1 ? "" : history_get(to);
+            if (line != NULL) {
+                rub_out(length);
+                strncpy(buf, line, (size_t)maxlen - 1);
+                buf[maxlen - 1] = '\0';
+                length = (int)strlen(buf);
+                kprintf("%s", buf);
+                back = to;
             }
-
-            return pos;
-        } else if (c == '\b' || c == 0x7F) {
-            /* Backspace */
-            if (pos > 0) {
-                pos--;
-                uart_putc('\b');
-                uart_putc(' ');
-                uart_putc('\b');
-            }
-        } else if (c >= 32 && c < 127) {
-            /* Printable character */
-            if (pos < maxlen - 1) {
-                buf[pos++] = c;
-                uart_putc(c);
-            }
+        } else if (key >= 32 && key < 127 && length < maxlen - 1) {
+            buf[length++] = (char)key;
+            kprintf("%c", key);
         }
-        /* Ignore other control characters including escape sequences */
     }
 }
 
 /**
  * Parse command line into argc/argv
  */
-int shell_parse(char *line, int *argc, char **argv)
+void shell_parse(char *line, int *argc, char **argv)
 {
     int i = 0;
     char *p = line;
-
-    *argc = 0;
 
     /* Skip leading whitespace */
     while (*p == ' ' || *p == '\t') {
@@ -512,7 +338,6 @@ int shell_parse(char *line, int *argc, char **argv)
     }
 
     *argc = i;
-    return 0;
 }
 
 /**
@@ -1042,40 +867,18 @@ static int cmd_mv(int argc, char **argv)
  */
 static int cmd_save(int argc, char **argv)
 {
-    vfs_filesystem_t *fs;
-    int ret;
-
     (void)argc;
     (void)argv;
 
-    kprintf("\nSaving filesystem to disk...\n");
-
-    /* Get root filesystem */
-    fs = vfs_get_root_fs();
-    if (fs == NULL) {
-        kprintf("[ERROR] Failed to get root filesystem\n");
+    vfs_filesystem_t *fs = vfs_get_root_fs();
+    if (fs == NULL || fs_save_to_disk(fs) < 0) {
+        kprintf("save: the files are not saved\n");
         return -1;
     }
-
-    /* Save filesystem to disk */
-    ret = fs_save_to_disk(fs);
-    if (ret < 0) {
-        kprintf("[ERROR] Failed to save filesystem to disk\n");
-        return -1;
+    kprintf("The files are in %s on the host. The next boot loads them.\n", FS_IMAGE_FILENAME);
+    if (history_save() < 0) {
+        kprintf("The command history is not saved.\n");
     }
-
-    /* Persist the command history alongside the FS. The FS save already
-     * succeeded, so a history_save failure is logged and ignored here - it must
-     * NOT turn this deliberate `save` into a failure. */
-    if (history_save() == 0) {
-        kprintf("Command history saved.\n");
-    } else {
-        kprintf("Command history not saved (history persistence unavailable).\n");
-    }
-
-    kprintf("Filesystem saved successfully!\n");
-    kprintf("Changes will persist across reboots (stored in %s)\n\n", FS_IMAGE_FILENAME);
-
     return 0;
 }
 
@@ -1088,10 +891,9 @@ static int cmd_uname(int argc, char **argv)
     (void)argv;
 
     kprintf("\nAEOS (Abdalla's Educational Operating System)\n");
-    kprintf("Version: 1.0.0\n");
+    kprintf("Version: " AEOS_VERSION "\n");
     kprintf("Architecture: AArch64 (ARMv8-A)\n");
-    kprintf("Platform: QEMU virt (Cortex-A57)\n");
-    kprintf("\n");
+    kprintf("Platform: QEMU virt (Cortex-A57)\n\n");
 
     return 0;
 }
@@ -1165,6 +967,10 @@ static int cmd_edit(int argc, char **argv)
         kprintf("Usage: %s <filename>\n", argv[0]);
         return -1;
     }
+    if (gui_is_running()) {
+        kprintf("%s draws on the serial terminal. On the desktop there's Notes.\n", argv[0]);
+        return -1;
+    }
     if (!resolve_path(argv[1], path)) {
         return -1;
     }
@@ -1182,26 +988,12 @@ static int cmd_edit(int argc, char **argv)
  */
 static int cmd_history(int argc, char **argv)
 {
-    int count = (history_count < HISTORY_SIZE) ? history_count : HISTORY_SIZE;
-    int i;
-
     (void)argc;
     (void)argv;
 
-    if (count == 0) {
-        kprintf("No commands in history.\n");
-        return 0;
+    for (int i = history_count - 1; i >= 0; i--) {
+        kprintf("  %3d  %s\n", history_count - i, history_get(i));
     }
-
-    kprintf("\nCommand History:\n");
-    for (i = count - 1; i >= 0; i--) {
-        const char *cmd = history_get(i);
-        if (cmd != NULL) {
-            kprintf("  %3d  %s\n", count - i, cmd);
-        }
-    }
-    kprintf("\n");
-
     return 0;
 }
 
@@ -1503,41 +1295,26 @@ static int cmd_exit(int argc, char **argv)
 }
 
 /**
- * startx - Start graphical desktop environment
+ * startx - Start the desktop, which never comes back here
  */
 static int cmd_startx(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
 
-    kprintf("\nStarting graphical desktop environment...\n");
-
-    /* Initialize GUI if not already initialized */
-    if (gui_init() == 0) {
-        /* Run GUI - this will block until user exits */
-        gui_run();
-
-        /* GUI exited, return to shell */
-        kprintf("\nReturned to text shell.\n");
-        kprintf("Type 'startx' to launch GUI again, or 'help' for commands.\n\n");
-    } else {
-        kprintf(ANSI_RED "Error: Failed to initialize GUI." ANSI_RESET "\n");
-        kprintf("Make sure you're running with graphical display support:\n");
-        kprintf("  make run-ramfb   (recommended)\n");
-        kprintf("  make run-virtio\n");
+    if (gui_is_running()) {
+        kprintf("This is the desktop.\n");
+        return -1;
     }
-
-    return 0;
+    if (gui_init() != 0) {
+        kprintf("There is no display. make run-gui starts QEMU with one.\n");
+        return -1;
+    }
+    gui_run();
 }
 
 /**
- * exec - Load and run a static ELF64 at EL0.
- *
- * Resolves the path argument and hands it to elf_exec_file (the same loader the
- * boot path uses). The loader logs "exec: loaded ..." / "exec: ... returned"
- * itself, so on success this prints nothing extra; on a negative return it
- * reports the failure (the loader already logged the specific reason). The EL0
- * program runs synchronously to completion, then the prompt returns.
+ * exec - Run a program in user mode and wait for it
  */
 static int cmd_run_elf(int argc, char **argv)
 {
@@ -1582,6 +1359,19 @@ static int cmd_spin(int argc, char **argv)
 }
 
 /**
+ * panic - Read address 0 in the kernel, where nothing is mapped
+ */
+static int cmd_panic(int argc, char **argv)
+{
+    uint64_t nowhere = 0;
+    (void)argc;
+    (void)argv;
+
+    __asm__ volatile("ldr %0, [%0]" : "+r"(nowhere));
+    return 0;
+}
+
+/**
  * kill - End a thread or a user program by pid
  */
 static int cmd_kill(int argc, char **argv)
@@ -1597,9 +1387,7 @@ static int cmd_kill(int argc, char **argv)
             kprintf("kill: invalid pid '%s'\n", argv[1]);
             return -1;
         }
-        /* Reject before the accumulate would wrap uint64_t (no UINT64_MAX in
-         * this tree, so the ((uint64_t)-1) idiom the editor guards use). A
-         * wrapped pid could collide with a real registered pid. */
+        /* A number that wrapped could be somebody else's pid. */
         if (pid > (((uint64_t)-1) - 9) / 10) {
             kprintf("kill: pid '%s' out of range\n", argv[1]);
             return -1;
@@ -1615,81 +1403,50 @@ static int cmd_kill(int argc, char **argv)
     return 0;
 }
 
+/* Four numbers from 0 to 255 with dots between them */
+static bool parse_ip(const char *c, uint8_t ip[IP_ADDR_LEN])
+{
+    for (int i = 0; i < IP_ADDR_LEN; i++) {
+        uint32_t n = 0;
+
+        if (*c < '0' || *c > '9') {
+            return false;
+        }
+        while (*c >= '0' && *c <= '9') {
+            n = n * 10 + (uint32_t)(*c++ - '0');
+            if (n > 255) {
+                return false;
+            }
+        }
+        ip[i] = (uint8_t)n;
+        if (*c++ != (i < IP_ADDR_LEN - 1 ? '.' : '\0')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /**
- * ping - Send one ICMP echo to an IPv4 host and print the bounded result.
- *
- * Parses a dotted-quad (four 0-255 octets split on '.', no DNS/hostname) the
- * way cmd_kill parses a pid: digit-only fields, range-guarded, malformed input
- * rejected with an invalid-ip message and -1. With no argument it defaults to
- * the slirp gateway 10.0.2.2 (the demo target; only 10.0.2.2 is guaranteed to
- * reply in this build - any other parse-valid address may legitimately time
- * out, which is fine).
- *
- * The bound lives entirely inside net_ping (a uptime-ms deadline in production,
- * a spin-count under TEST_BUILD), so this command does NO waiting itself: it
- * calls net_ping once and prints reply/timeout/no-device. It NEVER loops or
- * hangs the prompt.
+ * ping - Send one ping and wait up to two seconds for the answer
  */
 static int cmd_ping(int argc, char **argv)
 {
     uint8_t ip[IP_ADDR_LEN] = { GW_IP_0, GW_IP_1, GW_IP_2, GW_IP_3 };
 
-    if (argc >= 2) {
-        /* Parse exactly four octets split on '.', each digit-only and 0-255.
-         * Reject non-digits, an octet > 255, and a wrong dot count (missing or
-         * extra) - the cmd_kill range-guard idiom adapted to four fields, so a
-         * malformed arg can never produce a wrong address or overflow. */
-        const char *c = argv[1];
-        int octet_idx = 0;
-        for (;;) {
-            if (*c < '0' || *c > '9') {
-                kprintf("ping: invalid ip '%s'\n", argv[1]);
-                return -1;
-            }
-            uint32_t octet = 0;
-            while (*c >= '0' && *c <= '9') {
-                octet = octet * 10 + (uint32_t)(*c - '0');
-                if (octet > 255) {
-                    kprintf("ping: invalid ip '%s'\n", argv[1]);
-                    return -1;
-                }
-                c++;
-            }
-            if (octet_idx >= IP_ADDR_LEN) {
-                kprintf("ping: invalid ip '%s'\n", argv[1]);
-                return -1;
-            }
-            ip[octet_idx++] = (uint8_t)octet;
-
-            if (*c == '\0') {
-                break;
-            }
-            if (*c != '.') {
-                kprintf("ping: invalid ip '%s'\n", argv[1]);
-                return -1;
-            }
-            c++;        /* step over the dot to the next octet */
-        }
-        if (octet_idx != IP_ADDR_LEN) {
-            kprintf("ping: invalid ip '%s'\n", argv[1]);
-            return -1;
-        }
+    if (argc >= 2 && !parse_ip(argv[1], ip)) {
+        kprintf("ping: invalid ip '%s'\n", argv[1]);
+        return -1;
     }
-
     if (!virtio_net_available()) {
         kprintf("ping: no network device\n");
         return -1;
     }
 
-    /* net_ping resolves the next hop, sends one echo, and bounded-polls for the
-     * matching reply. It is bounded internally; we never wait here. */
     int rc = net_ping(ip);
     if (rc == 0) {
-        kprintf("reply from %u.%u.%u.%u\n",
-                (uint32_t)ip[0], (uint32_t)ip[1], (uint32_t)ip[2], (uint32_t)ip[3]);
+        kprintf("reply from %u.%u.%u.%u\n", ip[0], ip[1], ip[2], ip[3]);
     } else {
-        kprintf("ping %u.%u.%u.%u: timeout\n",
-                (uint32_t)ip[0], (uint32_t)ip[1], (uint32_t)ip[2], (uint32_t)ip[3]);
+        kprintf("ping %u.%u.%u.%u: timeout\n", ip[0], ip[1], ip[2], ip[3]);
     }
     return rc;
 }
@@ -1736,6 +1493,7 @@ static const struct {
     {"irqinfo", cmd_irqinfo, "Count the interrupts and exceptions"},
     {"uname",   cmd_uname,   "Say what this is"},
     {"startx",  cmd_startx,  "Start the desktop"},
+    {"panic",   cmd_panic,   "Crash the kernel, to see what it prints"},
     {"exit",    cmd_exit,    "Turn the machine off"},
 
     {NULL,      NULL,        "The shell"},
