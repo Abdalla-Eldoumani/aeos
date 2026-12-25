@@ -50,6 +50,7 @@ void scheduler_exit(void) __attribute__((noreturn));
 typedef struct {
     uint64_t ready;                 /* threads waiting for the CPU */
     uint64_t context_switches;
+    uint64_t idle_ms;               /* time with nothing to run */
 } scheduler_stats_t;
 
 void scheduler_get_stats(scheduler_stats_t *stats);
