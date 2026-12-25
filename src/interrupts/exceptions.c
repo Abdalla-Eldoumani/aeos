@@ -205,16 +205,15 @@ void handle_irq(uint32_t source, uint32_t type, cpu_context_t *context)
         return;
     }
 
-    /* Call registered handler */
+    /* EOI first: the timer handler may switch threads and not come back here
+     * until this one is scheduled again. */
+    gic_end_of_irq(irq);
     handler = irq_handlers[irq];
     if (handler != NULL) {
         handler();
     } else {
         klog_warn("Unhandled IRQ: %u", irq);
     }
-
-    /* Signal end of interrupt */
-    gic_end_of_irq(irq);
 }
 
 /**
