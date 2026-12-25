@@ -1,8 +1,8 @@
 /* ============================================================================
  * AEOS - Abdalla's Educational Operating System
  * File: src/boot/boot.asm
- * Description: Bootstrap code - first code executed by the kernel
- *              Sets up execution environment and jumps to C kernel
+ * Description: The first code that runs. It gets to EL1 with a stack and a clean
+ *              BSS, and calls kernel_main
  * ============================================================================ */
 
 include(`src/boot/macros.m4')
@@ -10,14 +10,8 @@ include(`src/boot/macros.m4')
     .section .text.boot
     .global _start
 
-/* ============================================================================
- * _start - Kernel entry point
- * Called by bootloader/QEMU with:
- *   - CPU in EL2 or EL3 (QEMU virt board starts in EL2)
- *   - MMU disabled
- *   - Caches disabled
- *   - x0 = device tree blob address (not used initially)
- * ============================================================================ */
+/* QEMU starts core 0 here, in EL1 with the MMU and the caches off. The other
+ * cores wait until smp_init starts them. */
 _start:
     /* First, check which CPU core we are (only core 0 boots) */
     mrs x1, mpidr_el1
@@ -30,9 +24,6 @@ secondary_cpu_park:
     b secondary_cpu_park
 
 primary_cpu:
-    /* Save device tree pointer (x0) for later use */
-    mov x19, x0
-
     /* Check current exception level */
     mrs x0, CurrentEL
     and x0, x0, 0xC             /* Extract EL bits [3:2] */
@@ -103,9 +94,8 @@ drop_to_el1:
  * EL1 Entry - Now running in EL1 (kernel mode)
  * ============================================================================ */
 el1_entry:
-    /* CRITICAL FIX: Set BOTH SP_EL0 and SP_EL1 to the SAME value */
-    /* This way it doesn't matter if SPSel changes unexpectedly */
-
+    /* Both stack pointers get the boot stack. The kernel uses SP_EL1, and
+     * SP_EL0 is replaced when a user program starts. */
     ldr x0, =__stack_top        /* x0 = __stack_top (linker symbol) */
 
     /* Set SP_EL0 by switching to it */
@@ -117,9 +107,6 @@ el1_entry:
     msr spsel, #1
     ISB
     mov sp, x0                  /* SP_EL1 = __stack_top */
-
-    /* Both SP_EL0 and SP_EL1 now point to the same stack */
-    /* Interrupts will work regardless of SPSel value */
 
     /* Disable MMU and caches (should already be disabled) */
     mrs x0, sctlr_el1
@@ -134,21 +121,14 @@ el1_entry:
     ldr x1, =__bss_end
     ZERO_MEMORY(x0, x1, x2)
 
-    /* Stamp the stack-overflow guard sentinel at the bottom of the boot stack.
-     * STACK_GUARD_MAGIC in include/aeos/stack_guard.h must match this value.
-     * The overflow check reads this word; a corrupted word means the stack grew
-     * past its bottom. Done before the DTB restore so x0/x1 are free here. */
+    /* STACK_GUARD_MAGIC from stack_guard.h, in the lowest word of the stack */
     ldr x0, =__stack_limit
     ldr x1, =0xAE057ACC
     str x1, [x0]
 
-    /* Restore device tree pointer */
-    mov x0, x19
-
-    /* Jump to C kernel entry point */
     bl kernel_main
 
-    /* If kernel_main returns (should never happen), halt */
+    /* It doesn't return. */
 halt:
     WFI
     b halt
