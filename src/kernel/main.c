@@ -20,6 +20,7 @@
 #include <aeos/semihosting.h>
 #include <aeos/shell.h>
 #include <aeos/smp.h>
+#include <aeos/string.h>
 #include <aeos/timer.h>
 #include <aeos/types.h>
 #include <aeos/uart.h>
@@ -53,23 +54,34 @@ static void display_banner(void)
 /* Mount the filesystem `save` left on the host, or an empty one. */
 static void init_filesystem(void)
 {
-    vfs_init();
-    semihost_init();
-
     vfs_filesystem_t *ramfs = ramfs_create();
     if (ramfs == NULL) {
         klog_error("Failed to create ramfs");
         return;
     }
-    fs_load_from_disk(ramfs);
-    vfs_register_filesystem(ramfs);
-    vfs_mount("/", ramfs);
+    if (semihost_available()) {
+        fs_load_from_disk(ramfs);
+    }
+    vfs_mount_root(ramfs);
 }
 
+/* Write a program that is built into the kernel, unless a saved file that isn't
+ * a program already has its name. */
 static void write_program(const char *path, const unsigned char *start,
                           const unsigned char *end)
 {
-    int fd = vfs_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+    char magic[4];
+    int fd = vfs_open(path, O_RDONLY, 0);
+    if (fd >= 0) {
+        bool program = vfs_read(fd, magic, sizeof(magic)) == sizeof(magic) &&
+                       memcmp(magic, start, sizeof(magic)) == 0;
+        vfs_close(fd);
+        if (!program) {
+            return;
+        }
+    }
+
+    fd = vfs_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0755);
     if (fd < 0) {
         klog_error("Failed to create %s", path);
         return;
@@ -103,6 +115,7 @@ void kernel_main(void)
     vmm_report();
 
     interrupts_init();
+    semihost_init();
     gic_init();
     timer_init();
     interrupts_enable();
