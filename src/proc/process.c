@@ -96,11 +96,12 @@ process_t *process_create(process_entry_t entry_point, const char *name)
     proc->sp = ((uint64_t)stack_top) & ~0xFULL;
 
     /* Return address goes to entry point; frame pointer mirrors SP */
-    proc->x30 = (uint64_t)entry_point;
+    extern void thread_start(void);
+    proc->x30 = (uint64_t)thread_start;
     proc->x29 = proc->sp;
 
     /* Clear other callee-saved registers */
-    proc->x19 = 0;
+    proc->x19 = (uint64_t)entry_point;
     proc->x20 = 0;
     proc->x21 = 0;
     proc->x22 = 0;
