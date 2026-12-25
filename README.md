@@ -10,8 +10,8 @@ AEOS is a 64-bit ARM kernel I wrote in C and assembly to learn how an operating 
 
 ```
 The shell was up 0.8 seconds after QEMU started.
-uptime said 17 ticks, and 520 after 5.0 seconds. That's 100.2 a second.
-Two threads that never yield took turns for 3 seconds and got 153 and 148 ticks. The shell still answered.
+uptime said 15 ticks, and 518 after 5.0 seconds. That's 100.2 a second.
+Two threads that never yield took turns for 3 seconds and got 155 and 154 ticks. The shell still answered.
 Pinged it 10 times from outside and got 10 answers.
 Ran a program that reads address 0. The kernel said "/crash stopped: it can't read address 0x0 (pc 0x80000018)", and the shell went on.
 exit turned the machine off.
@@ -63,7 +63,7 @@ The timer interrupts 100 times a second. That's when the scheduler takes the CPU
 
 A user program is an ELF file. It's loaded into its own 2 MB, where its code can't be written and its data can't be run, and it can't touch the kernel's memory. It asks the kernel for things with four system calls. If it does something it shouldn't, the kernel ends it and says where it was.
 
-The memory underneath comes from a buddy allocator for whole pages and a `kmalloc` on top of a 4 MB heap. The desktop is drawn from scratch 30 times a second into plain memory, and a virtio driver sends it to QEMU.
+The memory underneath comes from a buddy allocator for whole pages and a `kmalloc` on top of a 4 MB heap. The whole desktop is drawn again 30 times a second into plain memory, and a virtio driver sends it to QEMU.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) has the boot order and follows a click, a `save` and a ping through the kernel. From there it goes on to a page for each part, about why it's built that way and what went wrong first.
 
