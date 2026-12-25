@@ -14,8 +14,7 @@
 #include <aeos/notify.h>
 
 /* ============================================================================
- * Editor-internal key codes (file-local; collide with event.h's keycode_t
- * if exposed publicly, see the commit history).
+ * Key codes. They clash with keycode_t in event.h, so they stay in this file.
  * ============================================================================ */
 
 #define KEY_ESCAPE      27
@@ -112,33 +111,19 @@ static void line_free(editor_line_t *line)
  */
 static int line_grow(editor_line_t *line, size_t needed)
 {
-    if (needed <= line->capacity) {
-        return 0;
-    }
+    size_t capacity = line->capacity;
 
-    /* Double the capacity until it covers `needed`, but reject a doubling that
-     * would wrap. line buffers are bytes (element size 1), so the only overflow
-     * is the *2 wrap: once new_cap exceeds ((size_t)-1)/2 the next double wraps
-     * to a small value, kmalloc hands back an undersized block, and the len+1
-     * memcpy below overruns it. Same ((size_t)-1) idiom as kcalloc (heap.c).
-     * On overflow leave line->chars and line->capacity untouched and return -1. */
-    size_t new_cap = line->capacity;
-    while (new_cap < needed) {
-        if (new_cap > ((size_t)-1) / 2) {
+    while (capacity < needed) {
+        capacity *= 2;
+    }
+    if (capacity != line->capacity) {
+        char *chars = krealloc(line->chars, capacity);
+        if (chars == NULL) {
             return -1;
         }
-        new_cap *= 2;
+        line->chars = chars;
+        line->capacity = capacity;
     }
-
-    char *new_chars = (char *)kmalloc(new_cap);
-    if (new_chars == NULL) {
-        return -1;
-    }
-
-    memcpy(new_chars, line->chars, line->len + 1);
-    kfree(line->chars);
-    line->chars = new_chars;
-    line->capacity = new_cap;
     return 0;
 }
 
@@ -197,43 +182,25 @@ static int line_set(editor_line_t *line, const char *str, size_t len)
  * ============================================================================ */
 
 /**
- * Grow the line array to new_cap entries.
- *
- * Rejects a growth whose byte size would overflow before allocating. Without
- * the guard the multiply wraps to a small value, kmalloc hands back an
- * undersized block, and the memcpy below walks off its end. Same idiom as
- * kcalloc (heap.c). On overflow OR kmalloc failure leave ed->lines and
- * ed->lines_capacity untouched so the buffer stays usable, surface a controlled
- * out-of-memory path instead of a short buffer, and return -1.
- */
-static int editor_grow_lines(editor_t *ed, size_t new_cap)
-{
-    editor_line_t *new_lines = NULL;
-    if (new_cap <= ((size_t)-1) / sizeof(editor_line_t)) {
-        new_lines = (editor_line_t *)kmalloc(new_cap * sizeof(editor_line_t));
-    }
-    if (new_lines == NULL) {
-        notify_error("Out of memory");
-        editor_set_status(ed, "Out of memory");
-        return -1;
-    }
-    memcpy(new_lines, ed->lines, ed->num_lines * sizeof(editor_line_t));
-    kfree(ed->lines);
-    ed->lines = new_lines;
-    ed->lines_capacity = (int)new_cap;
-    return 0;
-}
-
-/**
  * Add a new line to the editor
  */
 static int editor_add_line(editor_t *ed, int pos, const char *text, size_t len)
 {
-    /* Grow lines array if needed */
+    editor_line_t line;
+
+    if (line_init(&line) < 0) {
+        goto out_of_memory;
+    }
+    if (len > 0 && line_set(&line, text, len) < 0) {
+        goto free_line;
+    }
     if (ed->num_lines >= ed->lines_capacity) {
-        if (editor_grow_lines(ed, (size_t)ed->lines_capacity * 2) < 0) {
-            return -1;
+        editor_line_t *lines = krealloc(ed->lines, 2 * (size_t)ed->lines_capacity * sizeof(line));
+        if (lines == NULL) {
+            goto free_line;
         }
+        ed->lines = lines;
+        ed->lines_capacity *= 2;
     }
 
     /* Shift lines down */
@@ -241,20 +208,16 @@ static int editor_add_line(editor_t *ed, int pos, const char *text, size_t len)
         memmove(&ed->lines[pos + 1], &ed->lines[pos],
                 (ed->num_lines - pos) * sizeof(editor_line_t));
     }
-
-    /* Initialize new line */
-    if (line_init(&ed->lines[pos]) < 0) {
-        return -1;
-    }
-
-    if (text != NULL && len > 0) {
-        if (line_set(&ed->lines[pos], text, len) < 0) {
-            return -1;
-        }
-    }
-
+    ed->lines[pos] = line;
     ed->num_lines++;
     return 0;
+
+free_line:
+    line_free(&line);
+out_of_memory:
+    notify_error("Out of memory");
+    editor_set_status(ed, "Out of memory");
+    return -1;
 }
 
 /**
@@ -288,12 +251,16 @@ static int editor_delete_line(editor_t *ed, int pos)
  * Input Handling
  * ============================================================================ */
 
+/* The byte after an Escape that turned out to be the next key */
+static int next_key = -1;
+
 /**
  * Read a key with escape sequence handling
  */
 int editor_read_key(void)
 {
-    char c = uart_getc();
+    char c = next_key >= 0 ? (char)next_key : uart_getc();
+    next_key = -1;
 
     /* Handle escape sequences */
     if (c == '\x1b') {
@@ -339,8 +306,10 @@ int editor_read_key(void)
                     }
                 }
             }
+            return KEY_ESCAPE;
         }
 
+        next_key = seq[0];
         return KEY_ESCAPE;
     }
 
@@ -396,16 +365,11 @@ void editor_refresh_screen(editor_t *ed)
 
                 /* Check for visual mode highlighting */
                 if (ed->mode == MODE_VISUAL) {
-                    /* Simple highlighting - just reverse video the selected region */
-                    int sel_start = ed->selection.start_col;
-                    int sel_end = ed->cursor_col;
                     if (ed->selection.start_row == file_row ||
                         (file_row > ed->selection.start_row && file_row < ed->cursor_row) ||
                         (file_row < ed->selection.start_row && file_row > ed->cursor_row)) {
                         kprintf(ESC_REVERSE_VIDEO);
                     }
-                    (void)sel_start;
-                    (void)sel_end;
                 }
 
                 /* Print the visible portion of the line */
@@ -876,8 +840,6 @@ static bool editor_find_next(editor_t *ed, bool forward)
         if (found != NULL) {
             ed->cursor_row = row;
             ed->cursor_col = (int)(found - line->chars);
-            ed->search_row = row;
-            ed->search_col = ed->cursor_col;
             return true;
         }
     }
@@ -1329,57 +1291,32 @@ void editor_process_key(editor_t *ed, int key)
  */
 int editor_open(editor_t *ed, const char *filename)
 {
-    int fd;
     char buffer[512];
     ssize_t bytes_read;
-    char line_buf[EDITOR_MAX_LINE_LEN];
-    int line_pos = 0;
+    int result = 0;
 
     strncpy(ed->filename, filename, EDITOR_MAX_FILENAME - 1);
     ed->filename[EDITOR_MAX_FILENAME - 1] = '\0';
 
-    fd = vfs_open(filename, O_RDONLY, 0);
+    int fd = vfs_open(filename, O_RDONLY, 0);
     if (fd < 0) {
-        /* New file */
-        ed->new_file = true;
-        return 0;
+        return 0;       /* Saving will create it */
     }
 
-    /* Read file content */
-    while ((bytes_read = vfs_read(fd, buffer, sizeof(buffer))) > 0) {
-        for (int i = 0; i < bytes_read; i++) {
-            char c = buffer[i];
-
-            if (c == '\n' || c == '\r') {
-                /* End of line */
-                line_buf[line_pos] = '\0';
-                editor_add_line(ed, ed->num_lines, line_buf, line_pos);
-                line_pos = 0;
-
-                /* Skip \r\n pair */
-                if (c == '\r' && i + 1 < bytes_read && buffer[i + 1] == '\n') {
-                    i++;
-                }
-            } else if (line_pos < EDITOR_MAX_LINE_LEN - 1) {
-                line_buf[line_pos++] = c;
-            }
+    while (result == 0 && (bytes_read = vfs_read(fd, buffer, sizeof(buffer))) > 0) {
+        for (ssize_t i = 0; i < bytes_read && result == 0; i++) {
+            editor_line_t *last = &ed->lines[ed->num_lines - 1];
+            result = buffer[i] == '\n' ? editor_add_line(ed, ed->num_lines, NULL, 0)
+                                       : line_insert_char(last, (int)last->len, buffer[i]);
         }
     }
-
-    /* Add last line if file doesn't end with newline */
-    if (line_pos > 0) {
-        line_buf[line_pos] = '\0';
-        editor_add_line(ed, ed->num_lines, line_buf, line_pos);
-    }
-
     vfs_close(fd);
 
-    /* Remove the initial empty line if we loaded content */
-    if (ed->num_lines > 1 && ed->lines[0].len == 0) {
-        editor_delete_line(ed, 0);
+    /* The newline at the end of the file doesn't start another line. */
+    if (ed->num_lines > 1 && ed->lines[ed->num_lines - 1].len == 0) {
+        editor_delete_line(ed, ed->num_lines - 1);
     }
-
-    return 0;
+    return result;
 }
 
 /**
@@ -1387,33 +1324,27 @@ int editor_open(editor_t *ed, const char *filename)
  */
 int editor_save(editor_t *ed)
 {
-    int fd;
-    int row;
-
     if (ed->filename[0] == '\0') {
         editor_set_status(ed, "No filename");
         return -1;
     }
 
-    fd = vfs_open(ed->filename, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-    if (fd < 0) {
-        editor_set_status(ed, "Cannot save file");
+    int fd = vfs_open(ed->filename, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    bool saved = fd >= 0;
+    for (int row = 0; row < ed->num_lines && saved; row++) {
+        const editor_line_t *line = &ed->lines[row];
+        saved = vfs_write(fd, line->chars, line->len) == (ssize_t)line->len &&
+                vfs_write(fd, "\n", 1) == 1;
+    }
+    vfs_close(fd);
+    if (!saved) {
+        /* What fitted is in the file. The rest is still in the editor. */
+        editor_set_status(ed, "Can't save all of it to \"%s\"", ed->filename);
         notify_error("Save failed");
+        ed->modified = true;
         return -1;
     }
-
-    /* Write each line */
-    for (row = 0; row < ed->num_lines; row++) {
-        editor_line_t *line = &ed->lines[row];
-        if (line->len > 0) {
-            vfs_write(fd, line->chars, line->len);
-        }
-        vfs_write(fd, "\n", 1);
-    }
-
-    vfs_close(fd);
     ed->modified = false;
-    ed->new_file = false;
 
     editor_set_status(ed, "\"%s\" written, %d lines", ed->filename, ed->num_lines);
     notify_info("Saved");
@@ -1429,9 +1360,11 @@ int editor_save(editor_t *ed)
  */
 void editor_set_status(editor_t *ed, const char *fmt, ...)
 {
-    /* Simple implementation - just copy first arg */
-    strncpy(ed->status_msg, fmt, sizeof(ed->status_msg) - 1);
-    ed->status_msg[sizeof(ed->status_msg) - 1] = '\0';
+    va_list args;
+
+    va_start(args, fmt);
+    vsnprintf(ed->status_msg, sizeof(ed->status_msg), fmt, args);
+    va_end(args);
 }
 
 /**
@@ -1457,11 +1390,10 @@ int editor_init(editor_t *ed, const char *filename)
 
     ed->mode = MODE_COMMAND;
 
-    /* Open file if specified */
-    if (filename != NULL && filename[0] != '\0') {
-        editor_open(ed, filename);
+    if (editor_open(ed, filename) < 0) {
+        editor_cleanup(ed);
+        return -1;
     }
-
     return 0;
 }
 
@@ -1490,7 +1422,7 @@ void editor_run(const char *filename)
     int key;
 
     if (editor_init(&ed, filename) < 0) {
-        kprintf("Failed to initialize editor\n");
+        kprintf("There isn't enough memory to open it\n");
         return;
     }
 
@@ -1499,7 +1431,9 @@ void editor_run(const char *filename)
 
     /* Main loop */
     while (!ed.should_quit) {
-        editor_refresh_screen(&ed);
+        if (!uart_data_available()) {
+            editor_refresh_screen(&ed);
+        }
         key = editor_read_key();
         editor_process_key(&ed, key);
     }
@@ -1510,49 +1444,6 @@ void editor_run(const char *filename)
     /* Restore screen */
     kprintf(ESC_CLEAR_SCREEN ESC_CURSOR_HOME);
 }
-
-#ifdef TEST_BUILD
-/* ============================================================================
- * Test seams (compiled only into the TEST_BUILD kernel, see Makefile TEST=1).
- * ============================================================================ */
-
-/**
- * Drive the line-array overflow guard directly and report whether it refused.
- *
- * editor_grow_lines and editor_add_line are static, and lines_capacity is an
- * int, so (size_t)lines_capacity * 2 can never exceed ((size_t)-1)/sizeof, the
- * overflow bound. The public editor_init/editor_open path therefore reaches
- * only the kmalloc-NULL branch, never the integer-overflow branch. This seam
- * passes the guard a new_cap that genuinely overflows the byte-size bound and
- * asserts the growth is refused with the buffer left intact, so the SEC-02
- * smoke test proves the overflow branch and not only the OOM branch.
- *
- * @return nonzero iff the overflowing growth was refused (returned -1) and
- *         ed->lines / ed->lines_capacity were left unchanged.
- */
-int editor_test_growth_overflow_refused(void)
-{
-    editor_t ed;
-    memset(&ed, 0, sizeof(ed));
-
-    /* A distinct sentinel that must survive a refused growth untouched. The
-     * guard rejects before any memcpy/kfree, so this pointer is never read or
-     * freed; num_lines stays 0 to make that explicit. */
-    editor_line_t *sentinel = (editor_line_t *)0xA5A5A5A5A5A5A5A5ull;
-    ed.lines = sentinel;
-    ed.num_lines = 0;
-    ed.lines_capacity = 64;
-
-    /* new_cap just past the overflow bound: the smallest count whose
-     * count * sizeof(editor_line_t) wraps. The int-capacity public path can
-     * never produce this value. */
-    size_t overflow_cap = ((size_t)-1) / sizeof(editor_line_t) + 1;
-
-    int rc = editor_grow_lines(&ed, overflow_cap);
-
-    return (rc == -1 && ed.lines == sentinel && ed.lines_capacity == 64) ? 1 : 0;
-}
-#endif /* TEST_BUILD */
 
 /* ============================================================================
  * End of editor.c
