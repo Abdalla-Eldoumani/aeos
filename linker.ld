@@ -58,17 +58,18 @@ SECTIONS
     . = ALIGN(4096);
     _kernel_end = .;
 
-    /* Heap section FIRST (grows upward) */
+    /* 4 MB, of which the framebuffer takes 1.2 */
     .heap (NOLOAD) : ALIGN(4096) {
         __heap_start = .;
-        . = . + 0x400000;       /* 4MB heap (for framebuffer + allocations) */
+        . = . + 0x400000;
         __heap_end = .;
     } > RAM
 
-    /* Stack section AFTER heap (grows downward from top) */
+    /* The boot stack, 128 KB. It grows down to __stack_limit, where boot.asm puts
+     * a value that shows whether it grew too far. */
     .stack (NOLOAD) : ALIGN(4096) {
-        __stack_limit = .;      /* bottom of stack (lowest address); boot stamps a guard sentinel here */
-        . = . + 0x20000;        /* 128KB stack (doubled to prevent overflow) */
+        __stack_limit = .;
+        . = . + 0x20000;
         __stack_top = .;
     } > RAM
 
