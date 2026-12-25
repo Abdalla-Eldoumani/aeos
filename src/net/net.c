@@ -506,6 +506,18 @@ int net_ping(const uint8_t dst_ip[4])
     return result;
 }
 
+/* Answers whatever has arrived. The idle loops call this, since the driver has
+ * no interrupt to tell us a frame is waiting. */
+void net_poll(void)
+{
+    uint8_t buf[NET_RX_BUF_SIZE];
+    uint32_t len = 0;
+
+    while (net_rx_poll(buf, &len) == 1) {
+        net_rx_dispatch(buf, len);
+    }
+}
+
 /* ============================================================================
  * End of net.c
  * ============================================================================ */
