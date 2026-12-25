@@ -7,6 +7,7 @@
 #include <aeos/heap.h>
 #include <aeos/types.h>
 #include <aeos/kprintf.h>
+#include <aeos/panic.h>
 #include <aeos/spinlock.h>
 
 /**
@@ -25,18 +26,14 @@ typedef struct heap_block {
 #define BLOCK_HEADER_SIZE   sizeof(heap_block_t)
 #define MIN_BLOCK_SIZE      (BLOCK_HEADER_SIZE + 16)
 
-/**
- * Validate a block header magic. Logs a fatal message and halts on mismatch
- * so the corruption is visible at the actual fault site, not somewhere downstream.
- */
+/* A bad header means something wrote outside its block. Stop here, close to
+ * where it happened. */
 static void heap_check_magic(const heap_block_t *block, const char *where)
 {
     if (block->magic != HEAP_MAGIC) {
         klog_fatal("heap corruption at %p in %s: magic=%x size=%u",
                    block, where, block->magic, (uint32_t)block->size);
-        while (1) {
-            __asm__ volatile("wfi");
-        }
+        panic("The heap is corrupted", where);
     }
 }
 
@@ -68,8 +65,6 @@ void heap_init(void *heap_start, size_t heap_size)
 {
     heap_block_t *initial_block;
 
-    klog_info("Initializing kernel heap...");
-
     /* Save heap bounds */
     heap.heap_start = heap_start;
     heap.heap_size = heap_size;
@@ -88,9 +83,7 @@ void heap_init(void *heap_start, size_t heap_size)
     heap.first_block = initial_block;
     heap.initialized = true;
 
-    kprintf("  Heap region: %p - %p\n", heap_start, heap.heap_end);
-    kprintf("  Heap size: %u KB\n", (uint32_t)(heap_size / 1024));
-    klog_info("Heap initialization complete");
+    klog_info("Heap: %llu KB from %p", heap_size / 1024, heap_start);
 }
 
 /**
@@ -200,11 +193,8 @@ void kfree(void *ptr)
         return;
     }
 
-    /* A caller-supplied pointer that no longer lands on a valid header (the
-     * merge-then-free case where the old sub-header is now mid-block) is a
-     * caller error: refuse it and return. heap_check_magic stays a hard halt
-     * for internal traversal (find_free_block, merge_free_blocks), where a bad
-     * magic means the free list itself is corrupt. */
+    /* Freeing something twice, or something that kmalloc didn't return, is the
+     * caller's mistake and the heap is still fine. */
     uint64_t flags = spin_lock_irqsave(&heap_lock);
     if (block->magic != HEAP_MAGIC) {
         spin_unlock_irqrestore(&heap_lock, flags);
@@ -268,10 +258,6 @@ void *krealloc(void *ptr, size_t new_size)
         }
         if (block->size >= needed + MIN_BLOCK_SIZE) {
             split_block(block, needed);
-            /* split_block stamps the new tail's magic; re-stamp the shrunk head
-             * so the surviving `block` still carries a valid magic. */
-            block->magic = HEAP_MAGIC;
-            /* Tail came back free; coalesce it with anything free past it */
             merge_free_blocks(block->next);
         }
         spin_unlock_irqrestore(&heap_lock, flags);
@@ -337,53 +323,6 @@ void heap_get_stats(heap_stats_t *stats)
     stats->num_allocs = heap.num_allocs;
     stats->num_frees = heap.num_frees;
     spin_unlock_irqrestore(&heap_lock, flags);
-}
-
-/**
- * Print heap state for debugging
- */
-void heap_dump_state(void)
-{
-    heap_stats_t stats;
-    heap_block_t *block;
-    uint32_t block_num = 0;
-
-    kprintf("\n=== Heap State ===\n");
-    kprintf("Heap: %p - %p\n", heap.heap_start, heap.heap_end);
-
-    if (!heap.initialized) {
-        kprintf("Not initialized\n");
-        return;
-    }
-
-    heap_get_stats(&stats);
-    kprintf("Total: %u KB\n", (uint32_t)(stats.total_size / 1024));
-    kprintf("Used: %u KB (%u%%)\n",
-            (uint32_t)(stats.used_size / 1024),
-            (uint32_t)(stats.used_size * 100 / stats.total_size));
-    kprintf("Free: %u KB (%u%%)\n",
-            (uint32_t)(stats.free_size / 1024),
-            (uint32_t)(stats.free_size * 100 / stats.total_size));
-    kprintf("Blocks: %u\n", (uint32_t)stats.num_blocks);
-    kprintf("Allocs: %u, Frees: %u\n",
-            (uint32_t)stats.num_allocs,
-            (uint32_t)stats.num_frees);
-
-    kprintf("\nBlock list:\n");
-    block = heap.first_block;
-    while (block != NULL && block_num < 20) {
-        kprintf("  [%2u] %p: %6u bytes %s\n",
-                block_num,
-                block,
-                (uint32_t)block->size,
-                block->is_free ? "(free)" : "(used)");
-        block = block->next;
-        block_num++;
-    }
-    if (block != NULL) {
-        kprintf("  ... (more blocks)\n");
-    }
-    kprintf("=================\n\n");
 }
 
 /* ============================================================================
@@ -457,13 +396,7 @@ static void merge_free_blocks(heap_block_t *block)
         if (block->next != NULL) {
             block->next->prev = block;
         }
-        /* Invalidate the absorbed `next` header, which now sits interior to the
-         * survivor, so a stale kfree into the old `next` payload hits the
-         * bad-magic refuse path instead of reading a valid HEAP_MAGIC. */
-        next->magic = 0;
-        /* Re-stamp the survivor so a later kfree of the merged region still
-         * sees a valid magic. */
-        block->magic = HEAP_MAGIC;
+        next->magic = 0;    /* so that freeing it a second time is noticed */
     }
 
     /* Absorb the previous block by folding ourselves into it */
@@ -475,13 +408,7 @@ static void merge_free_blocks(heap_block_t *block)
         if (prev->next != NULL) {
             prev->next->prev = prev;
         }
-        /* `block`'s header is now interior to `prev`; invalidate it after the
-         * structural reads above so a stale kfree into `block`'s old payload
-         * hits the bad-magic refuse path instead of a valid HEAP_MAGIC. */
         block->magic = 0;
-        /* `prev` is the survivor; re-stamp it so the merged block carries a
-         * fresh valid magic. */
-        prev->magic = HEAP_MAGIC;
     }
 }
 
