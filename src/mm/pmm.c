@@ -33,7 +33,7 @@ static struct {
 static uint64_t get_buddy_addr(uint64_t addr, uint32_t order);
 static void add_to_free_list(uint64_t addr, uint32_t order);
 static uint64_t remove_from_free_list(uint32_t order);
-static bool is_in_free_list(uint64_t addr, uint32_t order);
+static bool take_from_free_list(uint64_t addr, uint32_t order);
 
 /**
  * Initialize the Physical Memory Manager
@@ -191,12 +191,9 @@ void pmm_free_pages(uint64_t addr, uint32_t order)
 
         /* Check if buddy is free */
         if (buddy_addr < pmm.mem_start || buddy_addr >= pmm.mem_end ||
-            !is_in_free_list(buddy_addr, order)) {
+            !take_from_free_list(buddy_addr, order)) {
             break;  /* Buddy not free, stop merging */
         }
-
-        /* Remove buddy from free list */
-        remove_from_free_list(order);
 
         /* Merge with buddy (use lower address) */
         if (buddy_addr < addr) {
@@ -245,9 +242,7 @@ void pmm_reserve_region(uint64_t start, uint64_t end)
 
             if (current + block_size <= end &&
                 (current & (block_size - 1)) == 0 &&
-                is_in_free_list(current, (uint32_t)order)) {
-                /* Remove this block */
-                remove_from_free_list((uint32_t)order);
+                take_from_free_list(current, (uint32_t)order)) {
                 pmm.free_pages -= (1 << order);
                 current += block_size;
                 found = true;
@@ -353,17 +348,14 @@ static uint64_t remove_from_free_list(uint32_t order)
 /**
  * Check if address is in free list
  */
-static bool is_in_free_list(uint64_t addr, uint32_t order)
+static bool take_from_free_list(uint64_t addr, uint32_t order)
 {
-    free_block_t *block = pmm.free_lists[order];
-
-    while (block != NULL) {
-        if ((uint64_t)block == addr) {
+    for (free_block_t **link = &pmm.free_lists[order]; *link != NULL; link = &(*link)->next) {
+        if ((uint64_t)*link == addr) {
+            *link = (*link)->next;
             return true;
         }
-        block = block->next;
     }
-
     return false;
 }
 
