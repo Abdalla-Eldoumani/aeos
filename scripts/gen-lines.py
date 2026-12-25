@@ -2,34 +2,23 @@
 # ============================================================================
 # AEOS - Abdalla's Educational Operating System
 # File: scripts/gen-lines.py
-# Description: Emit a sorted addr->file:line table from a linked kernel ELF's
-#              DWARF line program for use by the in-kernel backtrace.
+# Description: Write the address to file:line table of include/aeos/lines.h as C,
+#              from the debug info of a linked kernel
 #
 # Usage: python3 scripts/gen-lines.py <input.elf> <output.c>
 #
-# The output is a freestanding C source that defines:
-#   const aeos_line_entry_t aeos_lines[];
-#   const uint32_t          aeos_lines_count;
-#   const char              aeos_line_files[];
-# matching the declarations in include/aeos/lines.h.
-#
-# The table is the decoded output of the toolchain's own DWARF line program
-# (readelf --debug-dump=decodedline), the addr->file:line sibling of the
-# addr->name table scripts/gen-symbols.sh emits. It is extracted at build time
-# because .debug_line has VMA 0 and is not loaded by `qemu -kernel`, so an
-# in-kernel parser would read zeros.
+# `qemu -kernel` doesn't load the debug info, so the kernel can't look there
+# itself when it crashes.
 # ============================================================================
 
 import subprocess
 import sys
 import os
 
-# The kernel base (linker.ld ORIGIN). addr_off is the PC minus this so it fits
-# a uint32_t in the packed entry; line_lookup keys on lr - TEXT_BASE.
+# Where linker.ld puts the kernel. An entry holds the distance from here.
 TEXT_BASE = 0x40000000
 
-# The packed-entry field widths cap the table. A future kernel that exceeds any
-# of these must fail the build loudly rather than embed a truncated table.
+# The largest line number and file name offset that fit in an entry
 U16_MAX = 0xFFFF
 
 
@@ -50,8 +39,6 @@ def main():
     if not os.path.isfile(input_elf):
         die("input ELF '%s' not found" % input_elf)
 
-    # Decode the DWARF line program. This is the toolchain's own interpreter;
-    # we parse its plain-text rows rather than re-implementing the state machine.
     try:
         proc = subprocess.run(
             [readelf, "--debug-dump=decodedline", input_elf],
@@ -67,13 +54,8 @@ def main():
 
     text = proc.stdout.decode("utf-8", "replace")
 
-    # Each data row holds a starting address token matching ^0x[0-9a-fA-F]+$.
-    # The line number is the token immediately before it and the file name the
-    # token before that; the trailing View/Stmt columns sit after the address,
-    # so keying on the address token's position survives them. Rows without an
-    # address token (the section banner, the per-file "File name ... Stmt"
-    # header, blank separators, and a sequence-end row whose line is a literal
-    # "-") carry no addr->file:line mapping and are skipped.
+    # A row is "file line address ...". The headers have no address, and the row
+    # that ends a sequence has "-" for its line.
     rows = []  # (address, file, line)
     for raw in text.splitlines():
         tokens = raw.split()
@@ -84,12 +66,10 @@ def main():
             if tok.startswith("0x") and is_hex(tok[2:]):
                 addr_idx = i
                 break
-        # Need a file and a line token before the address.
         if addr_idx < 2:
             continue
         line_tok = tokens[addr_idx - 1]
         file_tok = tokens[addr_idx - 2]
-        # A sequence-end row uses "-" for the line; it has no source mapping.
         if not line_tok.isdigit():
             continue
         address = int(tokens[addr_idx], 16)
@@ -99,13 +79,10 @@ def main():
     if not rows:
         die("no decoded line rows parsed from '%s' (no DWARF line info?)" % input_elf)
 
-    # Sort by address. A stable sort keeps the readelf emission order within a
-    # single address, so the first row of a run is the canonical one.
     rows.sort(key=lambda r: r[0])
 
-    # Collapse consecutive same-(file,line) runs, keeping the FIRST entry. The
-    # backtrace wants the entry whose address is the largest <= PC, so only the
-    # boundary where (file,line) changes needs an entry.
+    # The kernel looks for the last entry at or before an address, so only the
+    # addresses where the file or the line changes are needed.
     collapsed = []
     prev = None  # (file, line)
     for address, fname, line in rows:
@@ -114,9 +91,8 @@ def main():
             collapsed.append((address, fname, line))
             prev = cur
 
-    # Build a deduplicated NUL-separated file-name pool and record each file's
-    # byte offset. The pool is emitted as a byte array, not a string literal,
-    # because embedded NULs in a literal trip -Werror (Pitfall 4).
+    # The file names one after another, each ending in a zero byte. An entry holds
+    # where its name starts.
     pool = bytearray()
     file_off = {}
     for _, fname, _ in collapsed:
@@ -125,9 +101,6 @@ def main():
             pool.extend(fname.encode("utf-8"))
             pool.append(0)
 
-    # GUARD/CLAMP: the packed entry uses u16 for file_off and line, so a kernel
-    # that grows past those limits must fail the build loudly. Never silently
-    # truncate to a wrong table.
     max_line = max(line for _, _, line in collapsed)
     if max_line > U16_MAX:
         die("max source line %d exceeds u16 (%d); widen aeos_line_entry_t.line"
@@ -135,12 +108,6 @@ def main():
     if len(pool) > U16_MAX:
         die("file-name pool is %d bytes, exceeds u16 file_off range (%d); "
             "widen aeos_line_entry_t.file_off" % (len(pool), U16_MAX))
-    max_off = max(file_off.values()) if file_off else 0
-    if max_off > U16_MAX:
-        die("file_off %d exceeds u16 (%d); widen aeos_line_entry_t.file_off"
-            % (max_off, U16_MAX))
-    # The address span fits u32 by construction (text is well under 4 GB above
-    # the base), but a row below the base would underflow the offset.
     for address, fname, line in collapsed:
         if address < TEXT_BASE:
             die("address 0x%x is below TEXT_BASE 0x%x (%s:%d); cannot offset"
@@ -184,8 +151,6 @@ def write_output(output_c, input_elf, entries, file_off, pool):
     lines.append("")
     lines.append("const uint32_t aeos_lines_count = %uu;" % len(entries))
     lines.append("")
-    # The pool is a byte-array initializer so its NUL separators do not sit in a
-    # string literal (which -Werror rejects). Wrap to keep lines readable.
     lines.append("const char aeos_line_files[] = {")
     row = "   "
     for i, b in enumerate(pool):
