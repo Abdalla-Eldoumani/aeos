@@ -7,19 +7,16 @@
 #include <aeos/event.h>
 #include <aeos/timer.h>
 #include <aeos/uart.h>
-#include <aeos/kprintf.h>
-#include <aeos/string.h>
 #include <aeos/framebuffer.h>
 
 /* Event queue */
 static event_t event_queue[EVENT_QUEUE_SIZE];
 static uint32_t queue_head = 0;
-static uint32_t queue_tail = 0;
 static uint32_t queue_count = 0;
 
 /* Mouse state */
-static int32_t mouse_x = 320;  /* Start at center */
-static int32_t mouse_y = 240;
+static int32_t mouse_x = FB_WIDTH / 2;
+static int32_t mouse_y = FB_HEIGHT / 2;
 static uint8_t mouse_buttons = 0;
 
 /* Keyboard modifier state */
@@ -48,89 +45,26 @@ static const char ascii_upper[] = {
     '?', 0  /* 56-57 */
 };
 
-/**
- * Initialize the event system
- */
-void event_init(void)
+/* When the queue is full the event is lost. */
+static void event_push(const event_t *event)
 {
-    klog_info("Initializing event system...");
-
-    queue_head = 0;
-    queue_tail = 0;
-    queue_count = 0;
-
-    /* Initialize mouse at center of screen */
-    mouse_x = FB_WIDTH / 2;
-    mouse_y = FB_HEIGHT / 2;
-    mouse_buttons = 0;
-
-    modifiers = 0;
-
-    klog_info("Event system initialized");
-}
-
-/**
- * Push an event to the queue
- * Uses memcpy instead of struct assignment for AArch64 safety with -O2
- */
-bool event_push(const event_t *event)
-{
-    if (queue_count >= EVENT_QUEUE_SIZE) {
-        return false;  /* Queue full */
+    if (queue_count < EVENT_QUEUE_SIZE) {
+        event_queue[(queue_head + queue_count) % EVENT_QUEUE_SIZE] = *event;
+        queue_count++;
     }
-
-    memcpy(&event_queue[queue_tail], event, sizeof(event_t));
-    queue_tail = (queue_tail + 1) % EVENT_QUEUE_SIZE;
-    queue_count++;
-
-    return true;
 }
 
-/**
- * Pop an event from the queue
- */
 bool event_pop(event_t *event)
-{
-    if (queue_count == 0) {
-        return false;  /* Queue empty */
-    }
-
-    memcpy(event, &event_queue[queue_head], sizeof(event_t));
-    queue_head = (queue_head + 1) % EVENT_QUEUE_SIZE;
-    queue_count--;
-
-    return true;
-}
-
-/**
- * Peek at next event
- */
-bool event_peek(event_t *event)
 {
     if (queue_count == 0) {
         return false;
     }
 
-    memcpy(event, &event_queue[queue_head], sizeof(event_t));
+    *event = event_queue[queue_head];
+    queue_head = (queue_head + 1) % EVENT_QUEUE_SIZE;
+    queue_count--;
+
     return true;
-}
-
-/**
- * Check if queue is empty
- */
-bool event_queue_empty(void)
-{
-    return queue_count == 0;
-}
-
-/**
- * Clear all events
- */
-void event_queue_clear(void)
-{
-    queue_head = 0;
-    queue_tail = 0;
-    queue_count = 0;
 }
 
 bool event_take_ctrl_c(void)
@@ -147,27 +81,17 @@ bool event_take_ctrl_c(void)
     return false;
 }
 
-/**
- * Convert keycode to ASCII
- */
-char keycode_to_ascii(keycode_t keycode, uint8_t mods)
+static char keycode_to_ascii(keycode_t keycode, uint8_t mods)
 {
-    bool shift = (mods & MOD_SHIFT) || (mods & MOD_CAPSLOCK);
+    bool shift = (mods & MOD_SHIFT) != 0;
 
-    if (keycode < sizeof(ascii_lower)) {
-        if (shift) {
-            /* For letters, caps lock should toggle shift behavior */
-            if (keycode >= KEY_A && keycode <= KEY_Z) {
-                if ((mods & MOD_SHIFT) && (mods & MOD_CAPSLOCK)) {
-                    return ascii_lower[keycode];  /* Both cancel out */
-                }
-            }
-            return ascii_upper[keycode];
-        }
-        return ascii_lower[keycode];
+    if (keycode >= KEY_A && keycode <= KEY_Z && (mods & MOD_CAPSLOCK)) {
+        shift = !shift;
     }
-
-    return 0;
+    if (keycode >= sizeof(ascii_lower)) {
+        return 0;
+    }
+    return shift ? ascii_upper[keycode] : ascii_lower[keycode];
 }
 
 /**
@@ -210,22 +134,33 @@ static void update_modifiers(keycode_t keycode, bool pressed)
     }
 }
 
-/**
- * Process UART input (fallback keyboard)
- */
-static void poll_uart_keyboard(void)
+/* What is typed on the serial terminal goes to the desktop too. */
+void event_poll(void)
 {
+    static const uint8_t special[] = {
+        [UART_KEY_UP - UART_KEY_UP] = KEY_UP,
+        [UART_KEY_DOWN - UART_KEY_UP] = KEY_DOWN,
+        [UART_KEY_RIGHT - UART_KEY_UP] = KEY_RIGHT,
+        [UART_KEY_LEFT - UART_KEY_UP] = KEY_LEFT,
+        [UART_KEY_HOME - UART_KEY_UP] = KEY_HOME,
+        [UART_KEY_END - UART_KEY_UP] = KEY_END,
+        [UART_KEY_PAGE_UP - UART_KEY_UP] = KEY_PAGE_UP,
+        [UART_KEY_PAGE_DOWN - UART_KEY_UP] = KEY_PAGE_DOWN,
+        [UART_KEY_DELETE - UART_KEY_UP] = KEY_DELETE,
+    };
+
     while (uart_data_available()) {
-        char c = uart_getc();
+        int c = uart_read_key();
         event_t event;
 
         event.type = EVENT_KEY_DOWN;
         event.timestamp = (uint32_t)timer_get_ticks();
         event.data.key.modifiers = modifiers;
-        event.data.key.ascii = c;
+        event.data.key.ascii = c < 128 ? (char)c : 0;
 
-        /* Map ASCII to keycode (simplified) */
-        if (c >= 'a' && c <= 'z') {
+        if (c >= UART_KEY_UP) {
+            event.data.key.keycode = special[c - UART_KEY_UP];
+        } else if (c >= 'a' && c <= 'z') {
             event.data.key.keycode = KEY_A + (c - 'a');
         } else if (c >= 'A' && c <= 'Z') {
             event.data.key.keycode = KEY_A + (c - 'A');
@@ -249,56 +184,11 @@ static void poll_uart_keyboard(void)
         } else {
             event.data.key.keycode = KEY_NONE;
         }
-
         event_push(&event);
 
-        /* Also push key up event immediately for UART */
         event.type = EVENT_KEY_UP;
         event_push(&event);
     }
-}
-
-/**
- * Poll all input devices
- */
-void event_poll(void)
-{
-    /* Poll UART for keyboard input (fallback) */
-    poll_uart_keyboard();
-
-    /* VirtIO input polling is done in virtio_input.c if available */
-}
-
-/**
- * Get current mouse position
- */
-void event_get_mouse_pos(int32_t *x, int32_t *y)
-{
-    if (x) *x = mouse_x;
-    if (y) *y = mouse_y;
-}
-
-/**
- * Set mouse position
- */
-void event_set_mouse_pos(int32_t x, int32_t y)
-{
-    /* Clamp to screen bounds */
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (x >= FB_WIDTH) x = FB_WIDTH - 1;
-    if (y >= FB_HEIGHT) y = FB_HEIGHT - 1;
-
-    mouse_x = x;
-    mouse_y = y;
-}
-
-/**
- * Get current modifiers
- */
-uint8_t event_get_modifiers(void)
-{
-    return modifiers;
 }
 
 /**
@@ -320,92 +210,52 @@ void event_generate_key(keycode_t keycode, bool pressed)
     event_push(&event);
 }
 
-/**
- * Generate mouse move event (used by input drivers)
- */
-void event_generate_mouse_move(int32_t dx, int32_t dy)
+static void push_mouse(event_type_t type)
 {
     event_t event;
 
-    /* Update mouse position */
-    mouse_x += dx;
-    mouse_y += dy;
-
-    /* Clamp to screen bounds */
-    if (mouse_x < 0) mouse_x = 0;
-    if (mouse_y < 0) mouse_y = 0;
-    if (mouse_x >= FB_WIDTH) mouse_x = FB_WIDTH - 1;
-    if (mouse_y >= FB_HEIGHT) mouse_y = FB_HEIGHT - 1;
-
-    event.type = EVENT_MOUSE_MOVE;
+    event.type = type;
     event.timestamp = (uint32_t)timer_get_ticks();
     event.data.mouse.x = mouse_x;
     event.data.mouse.y = mouse_y;
     event.data.mouse.buttons = mouse_buttons;
-    event.data.mouse.scroll = 0;
-
     event_push(&event);
 }
 
-/**
- * Set absolute mouse position (used by tablet devices)
- */
-void event_set_mouse_position(int32_t x, int32_t y)
+static void set_mouse(int32_t x, int32_t y)
 {
-    event_t event;
-    bool changed = false;
-
-    /* Update position if specified (not -1) */
-    if (x >= 0) {
-        if (x >= FB_WIDTH) x = FB_WIDTH - 1;
-        if (mouse_x != x) {
-            mouse_x = x;
-            changed = true;
-        }
-    }
-    if (y >= 0) {
-        if (y >= FB_HEIGHT) y = FB_HEIGHT - 1;
-        if (mouse_y != y) {
-            mouse_y = y;
-            changed = true;
-        }
-    }
-
-    /* Generate event if position changed */
-    if (changed) {
-        event.type = EVENT_MOUSE_MOVE;
-        event.timestamp = (uint32_t)timer_get_ticks();
-        event.data.mouse.x = mouse_x;
-        event.data.mouse.y = mouse_y;
-        event.data.mouse.buttons = mouse_buttons;
-        event.data.mouse.scroll = 0;
-
-        event_push(&event);
+    x = x < 0 ? 0 : x >= FB_WIDTH ? FB_WIDTH - 1 : x;
+    y = y < 0 ? 0 : y >= FB_HEIGHT ? FB_HEIGHT - 1 : y;
+    if (x != mouse_x || y != mouse_y) {
+        mouse_x = x;
+        mouse_y = y;
+        push_mouse(EVENT_MOUSE_MOVE);
     }
 }
 
-/**
- * Generate mouse button event (used by input drivers)
- */
+void event_generate_mouse_move(int32_t dx, int32_t dy)
+{
+    set_mouse(mouse_x + dx, mouse_y + dy);
+}
+
+void event_generate_mouse_x(int32_t x)
+{
+    set_mouse(x, mouse_y);
+}
+
+void event_generate_mouse_y(int32_t y)
+{
+    set_mouse(mouse_x, y);
+}
+
 void event_generate_mouse_button(uint8_t button, bool pressed)
 {
-    event_t event;
-
-    /* Update button state */
     if (pressed) {
         mouse_buttons |= button;
     } else {
-        mouse_buttons &= ~button;
+        mouse_buttons &= (uint8_t)~button;
     }
-
-    event.type = pressed ? EVENT_MOUSE_BUTTON_DOWN : EVENT_MOUSE_BUTTON_UP;
-    event.timestamp = (uint32_t)timer_get_ticks();
-    event.data.mouse.x = mouse_x;
-    event.data.mouse.y = mouse_y;
-    event.data.mouse.buttons = mouse_buttons;
-    event.data.mouse.scroll = 0;
-
-    event_push(&event);
+    push_mouse(pressed ? EVENT_MOUSE_BUTTON_DOWN : EVENT_MOUSE_BUTTON_UP);
 }
 
 /* ============================================================================
