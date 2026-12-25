@@ -527,21 +527,26 @@ static void put_in_buffer(char c, void *arg)
     }
 }
 
-int snprintf(char *buf, size_t size, const char *fmt, ...)
+int vsnprintf(char *buf, size_t size, const char *fmt, va_list args)
 {
     if (buf == NULL || size == 0) {
         return 0;
     }
 
     struct buffer b = { .at = buf, .room = size - 1 };
+    vformat(put_in_buffer, &b, fmt, args);
+    *b.at = '\0';
+    return (int)(b.at - buf);
+}
+
+int snprintf(char *buf, size_t size, const char *fmt, ...)
+{
     va_list args;
 
     va_start(args, fmt);
-    vformat(put_in_buffer, &b, fmt, args);
+    int length = vsnprintf(buf, size, fmt, args);
     va_end(args);
-
-    *b.at = '\0';
-    return (int)(b.at - buf);
+    return length;
 }
 
 /* ============================================================================
