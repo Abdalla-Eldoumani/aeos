@@ -193,6 +193,12 @@ bool event_queue_empty(void);
 void event_queue_clear(void);
 
 /**
+ * Whether Ctrl+C is in the queue. If so, it and the events before it are thrown
+ * away.
+ */
+bool event_take_ctrl_c(void);
+
+/**
  * Poll input devices and generate events
  * Should be called from timer interrupt or main loop
  */
