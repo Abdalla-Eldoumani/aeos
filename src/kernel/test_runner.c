@@ -589,9 +589,10 @@ static const char *user_bad_pointers(void)
     return RUN(no_such_call, 0) == 255 ? NULL : "a system call that doesn't exist";
 }
 
-PROGRAM(leaves_a_secret, "mov x0, #0x80000000\n mov x1, #0x5e\n str x1, [x0, #0x1000]\n"
+/* Not in the first 8 bytes of the page. The page allocator uses those. */
+PROGRAM(leaves_a_secret, "mov x0, #0x80000000\n mov x1, #0x5e\n str x1, [x0, #0x1008]\n"
                          "mov x0, #0\n" EXIT_X0);
-PROGRAM(reads_the_page,  "mov x0, #0x80000000\n ldr x0, [x0, #0x1000]\n" EXIT_X0);
+PROGRAM(reads_the_page,  "mov x0, #0x80000000\n ldr x0, [x0, #0x1008]\n" EXIT_X0);
 
 static const char *user_memory_is_private(void)
 {
