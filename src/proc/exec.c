@@ -131,23 +131,26 @@ static const char *load_image(const unsigned char *file, uint64_t size)
 /* Read the file and map it. Returns NULL, or why it can't be run. */
 static const char *load(const char *path)
 {
-    int fd = vfs_open(path, O_RDONLY, 0);
-    if (fd < 0) {
+    vfs_inode_t *inode;
+
+    if (vfs_path_lookup(path, &inode) < 0) {
         return "no such file";
+    }
+    uint64_t size = inode->size;
+    if (inode->type != VFS_FILE_REGULAR) {
+        return "not a file";
+    }
+    if (size == 0) {
+        return "the file is empty";
+    }
+    if (size > EXEC_MAX_FILE) {
+        return "the file is too big";
     }
 
     const char *why;
-    unsigned char *file = NULL;
-    vfs_inode_t *inode = vfs_fd_to_file(fd)->inode;
-    uint64_t size = inode->size;
-
-    if (inode->type != VFS_FILE_REGULAR) {
-        why = "not a file";
-    } else if (size == 0) {
-        why = "the file is empty";
-    } else if (size > EXEC_MAX_FILE) {
-        why = "the file is too big";
-    } else if ((file = kmalloc(size)) == NULL) {
+    unsigned char *file = kmalloc(size);
+    int fd = vfs_open(path, O_RDONLY, 0);
+    if (file == NULL) {
         why = "out of memory";
     } else if (vfs_read(fd, file, size) != (ssize_t)size) {
         why = "can't read the file";
