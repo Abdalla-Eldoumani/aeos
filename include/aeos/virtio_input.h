@@ -8,19 +8,6 @@
 #define AEOS_VIRTIO_INPUT_H
 
 #include <aeos/types.h>
-#include <aeos/virtio_gpu.h>  /* For common VirtIO definitions */
-
-/* VirtIO Input device type */
-#define VIRTIO_ID_INPUT     18
-
-/* VirtIO Input config selectors */
-#define VIRTIO_INPUT_CFG_UNSET      0x00
-#define VIRTIO_INPUT_CFG_ID_NAME    0x01
-#define VIRTIO_INPUT_CFG_ID_SERIAL  0x02
-#define VIRTIO_INPUT_CFG_ID_DEVIDS  0x03
-#define VIRTIO_INPUT_CFG_PROP_BITS  0x10
-#define VIRTIO_INPUT_CFG_EV_BITS    0x11
-#define VIRTIO_INPUT_CFG_ABS_INFO   0x12
 
 /* Linux input event types (from linux/input-event-codes.h) */
 #define EV_SYN          0x00
@@ -49,35 +36,14 @@ typedef struct {
     uint32_t value;     /* Event value */
 } __attribute__((packed)) virtio_input_event_t;
 
-/* VirtIO Input device state */
-typedef struct {
-    virtio_device_t vdev;
-    bool is_keyboard;
-    bool is_mouse;
-    bool initialized;
-} virtio_input_t;
-
 /**
- * Initialize VirtIO input devices
- * Scans for keyboard and mouse devices
- * @return 0 on success (at least one device found), -1 on error
+ * Start every keyboard, mouse and tablet there is. Returns -1 when there is none.
  */
 int virtio_input_init(void);
 
 /**
- * Poll VirtIO input devices
- * Generates events for the event queue
+ * Turn what they have sent into events for the queue in event.h.
  */
 void virtio_input_poll(void);
-
-/**
- * Check if VirtIO keyboard is available
- */
-bool virtio_keyboard_available(void);
-
-/**
- * Check if VirtIO mouse is available
- */
-bool virtio_mouse_available(void);
 
 #endif /* AEOS_VIRTIO_INPUT_H */
