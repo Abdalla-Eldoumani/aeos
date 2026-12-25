@@ -83,7 +83,7 @@ static char hist_blob[sizeof(hist_header_t) + HISTORY_SIZE * HISTORY_LINE_LEN];
 #define SHELL_KEY_DELETE      2006
 
 /* Current working directory */
-static char cwd[256] = "/";
+static char cwd[MAX_PATH_LEN] = "/";
 
 /* ============================================================================
  * Shell pipes
@@ -470,44 +470,49 @@ static void print_banner(void)
     kprintf("\n");
 }
 
-/**
- * Resolve a path relative to current working directory
- * Returns pointer to static buffer containing absolute path
- */
-static const char *resolve_path(const char *path)
+/* Turn what was typed into an absolute path without "." or ".." in it. Prints
+ * why and returns false when it's too long. */
+static bool resolve_path(const char *typed, char path[MAX_PATH_LEN])
 {
-    static char resolved[512];
+    size_t length = 0;
 
-    /* If path is NULL or empty, use current directory */
-    if (path == NULL || path[0] == '\0') {
-        return cwd;
+    if (typed[0] != '/' && strcmp(cwd, "/") != 0) {
+        strcpy(path, cwd);
+        length = strlen(cwd);
     }
 
-    /* If path is already absolute, return as-is */
-    if (path[0] == '/') {
-        return path;
-    }
-
-    /* Combine cwd with relative path */
-    if (strcmp(cwd, "/") == 0) {
-        /* Root directory - don't add extra slash */
-        resolved[0] = '/';
-        resolved[1] = '\0';
-        strncat(resolved, path, sizeof(resolved) - 2);
-    } else {
-        /* Non-root directory - add slash separator */
-        strncpy(resolved, cwd, sizeof(resolved) - 1);
-        resolved[sizeof(resolved) - 1] = '\0';
-
-        size_t len = strlen(resolved);
-        if (len < sizeof(resolved) - 2) {
-            resolved[len] = '/';
-            resolved[len + 1] = '\0';
-            strncat(resolved, path, sizeof(resolved) - len - 2);
+    while (*typed != '\0') {
+        size_t part = 0;
+        while (typed[part] != '\0' && typed[part] != '/') {
+            part++;
         }
+
+        if (part == 2 && typed[0] == '.' && typed[1] == '.') {
+            while (length > 0 && path[--length] != '/') {
+            }
+        } else if (part > 0 && !(part == 1 && typed[0] == '.')) {
+            if (length + 1 + part >= MAX_PATH_LEN) {
+                kprintf("that path is too long\n");
+                return false;
+            }
+            path[length++] = '/';
+            memcpy(path + length, typed, part);
+            length += part;
+        }
+        typed += typed[part] == '/' ? part + 1 : part;
     }
 
-    return resolved;
+    if (length == 0) {
+        path[length++] = '/';
+    }
+    path[length] = '\0';
+    return true;
+}
+
+static bool is_directory(const char *path)
+{
+    vfs_inode_t *inode;
+    return vfs_path_lookup(path, &inode) == 0 && inode->type == VFS_FILE_DIRECTORY;
 }
 
 /**
@@ -882,54 +887,58 @@ static int cmd_meminfo(int argc, char **argv)
 }
 
 /**
- * ls - List files in current directory
+ * ls - List a directory
  */
 static int cmd_ls(int argc, char **argv)
 {
-    const char *path;
-    int fd;
+    char path[MAX_PATH_LEN];
+    vfs_inode_t *inode;
     vfs_dirent_t entry;
-    int ret;
 
-    /* Resolve path - default to cwd if no argument */
-    path = (argc > 1) ? resolve_path(argv[1]) : cwd;
-
-    /* Open directory */
-    fd = vfs_open(path, O_RDONLY, 0);
-    if (fd < 0) {
-        kprintf("ls: cannot access '%s': No such file or directory\n", path);
+    if (!resolve_path(argc > 1 ? argv[1] : ".", path)) {
         return -1;
+    }
+    if (vfs_path_lookup(path, &inode) < 0) {
+        kprintf("ls: %s: No such file or directory\n", path);
+        return -1;
+    }
+    if (inode->type == VFS_FILE_REGULAR) {
+        kprintf("  [FILE] %s (%llu bytes)\n", path, inode->size);
+        return 0;
     }
 
     kprintf("\nListing: %s\n", path);
     kprintf("------------------------------------------------------\n");
-
-    /* Read directory entries */
-    while (1) {
-        ret = vfs_readdir(fd, &entry);
-        if (ret < 0) {
-            break;
-        }
-
-        klog_debug("ls: got entry name='%s' type=%d size=%llu",
-                   entry.name, entry.type, entry.size);
-
-        /* Print entry with color */
+    int fd = vfs_open(path, O_RDONLY, 0);
+    while (vfs_readdir(fd, &entry) == 0) {
         if (entry.type == VFS_FILE_DIRECTORY) {
-            klog_debug("ls: printing directory entry");
-            kprintf("  " ANSI_BLUE "[DIR]" ANSI_RESET "  " ANSI_BLUE "%s/" ANSI_RESET "\n", entry.name);
-            klog_debug("ls: directory entry printed");
+            kprintf("  " ANSI_BLUE "[DIR]  %s/" ANSI_RESET "\n", entry.name);
         } else {
-            klog_debug("ls: printing file entry");
-            kprintf("  [FILE] %s (%u bytes)\n", entry.name, (uint32_t)entry.size);
-            klog_debug("ls: file entry printed");
+            kprintf("  [FILE] %s (%llu bytes)\n", entry.name, entry.size);
         }
     }
-
-    kprintf("------------------------------------------------------\n\n");
-
     vfs_close(fd);
+    kprintf("------------------------------------------------------\n\n");
     return 0;
+}
+
+/* Open the file a command was asked to read, or say why it can't. */
+static int open_to_read(const char *command, const char *typed)
+{
+    char path[MAX_PATH_LEN];
+
+    if (!resolve_path(typed, path)) {
+        return -1;
+    }
+    if (is_directory(path)) {
+        kprintf("%s: %s: Is a directory\n", command, typed);
+        return -1;
+    }
+    int fd = vfs_open(path, O_RDONLY, 0);
+    if (fd < 0) {
+        kprintf("%s: %s: No such file or directory\n", command, typed);
+    }
+    return fd;
 }
 
 /**
@@ -937,39 +946,25 @@ static int cmd_ls(int argc, char **argv)
  */
 static int cmd_cat(int argc, char **argv)
 {
-    int fd;
     char buffer[256];
     ssize_t bytes_read;
-    const char *path;
 
     if (argc < 2) {
         kprintf("Usage: cat <filename>\n");
         return -1;
     }
-
-    /* Resolve path relative to cwd */
-    path = resolve_path(argv[1]);
-
-    /* Open file */
-    fd = vfs_open(path, O_RDONLY, 0);
+    int fd = open_to_read("cat", argv[1]);
     if (fd < 0) {
-        kprintf("cat: %s: No such file or directory\n", argv[1]);
         return -1;
     }
 
-    /* Read and print file contents */
     kprintf("\n");
-    while (1) {
-        bytes_read = vfs_read(fd, buffer, sizeof(buffer) - 1);
-        if (bytes_read <= 0) {
-            break;
+    while ((bytes_read = vfs_read(fd, buffer, sizeof(buffer))) > 0) {
+        for (ssize_t i = 0; i < bytes_read; i++) {
+            kprintf_putc(buffer[i]);
         }
-
-        buffer[bytes_read] = '\0';
-        kprintf("%s", buffer);
     }
     kprintf("\n");
-
     vfs_close(fd);
     return 0;
 }
@@ -979,26 +974,27 @@ static int cmd_cat(int argc, char **argv)
  */
 static int cmd_touch(int argc, char **argv)
 {
-    int fd;
-    const char *path;
+    char path[MAX_PATH_LEN];
+    vfs_inode_t *existing;
 
     if (argc < 2) {
         kprintf("Usage: touch <filename>\n");
         return -1;
     }
-
-    /* Resolve path relative to cwd */
-    path = resolve_path(argv[1]);
-
-    /* Create file */
-    fd = vfs_open(path, O_CREAT | O_WRONLY, 0644);
-    if (fd < 0) {
-        kprintf("touch: cannot create '%s': Permission denied or path not found\n", argv[1]);
+    if (!resolve_path(argv[1], path)) {
         return -1;
     }
+    if (vfs_path_lookup(path, &existing) == 0) {
+        return 0;
+    }
 
-    kprintf("Created file: %s\n", argv[1]);
+    int fd = vfs_open(path, O_CREAT | O_WRONLY, 0644);
+    if (fd < 0) {
+        kprintf("touch: cannot create '%s'\n", argv[1]);
+        return -1;
+    }
     vfs_close(fd);
+    kprintf("Created file: %s\n", argv[1]);
     return 0;
 }
 
@@ -1007,24 +1003,21 @@ static int cmd_touch(int argc, char **argv)
  */
 static int cmd_mkdir(int argc, char **argv)
 {
-    int ret;
-    const char *path;
+    char path[MAX_PATH_LEN];
+    vfs_inode_t *existing;
 
     if (argc < 2) {
         kprintf("Usage: mkdir <directory>\n");
         return -1;
     }
-
-    /* Resolve path relative to cwd */
-    path = resolve_path(argv[1]);
-
-    /* Create directory */
-    ret = vfs_mkdir(path, 0755);
-    if (ret < 0) {
-        kprintf("mkdir: cannot create directory '%s'\n", argv[1]);
+    if (!resolve_path(argv[1], path)) {
         return -1;
     }
-
+    if (vfs_mkdir(path, 0755) < 0) {
+        kprintf("mkdir: cannot create directory '%s'%s\n", argv[1],
+                vfs_path_lookup(path, &existing) == 0 ? ": It exists" : "");
+        return -1;
+    }
     kprintf("Created directory: %s\n", argv[1]);
     return 0;
 }
@@ -1034,96 +1027,16 @@ static int cmd_mkdir(int argc, char **argv)
  */
 static int cmd_cd(int argc, char **argv)
 {
-    const char *path = (argc > 1) ? argv[1] : "/";
-    int fd;
-    char new_cwd[256];
+    char path[MAX_PATH_LEN];
 
-    /* Handle special case: ".." (parent directory) */
-    if (strcmp(path, "..") == 0) {
-        /* Find the last '/' in cwd and truncate there */
-        size_t len = strlen(cwd);
-        if (len > 1) {
-            /* Start from end and find last '/' */
-            char *last_slash = NULL;
-            for (size_t i = len - 1; i > 0; i--) {
-                if (cwd[i] == '/') {
-                    last_slash = &cwd[i];
-                    break;
-                }
-            }
-            if (last_slash != NULL) {
-                if (last_slash == cwd) {
-                    /* Parent is root */
-                    strcpy(cwd, "/");
-                } else {
-                    /* Truncate at last slash */
-                    *last_slash = '\0';
-                }
-            } else {
-                /* No slash found, go to root */
-                strcpy(cwd, "/");
-            }
-        }
-        /* Already at root, stay there */
-        return 0;
-    }
-
-    /* Handle special case: "." (current directory) */
-    if (strcmp(path, ".") == 0) {
-        /* Stay in current directory */
-        return 0;
-    }
-
-    /* Build absolute path */
-    if (path[0] == '/') {
-        /* Absolute path */
-        strncpy(new_cwd, path, sizeof(new_cwd) - 1);
-        new_cwd[sizeof(new_cwd) - 1] = '\0';
-    } else {
-        /* Relative path - append to current directory */
-        if (strcmp(cwd, "/") == 0) {
-            new_cwd[0] = '/';
-            strncpy(new_cwd + 1, path, sizeof(new_cwd) - 2);
-            new_cwd[sizeof(new_cwd) - 1] = '\0';
-        } else {
-            strncpy(new_cwd, cwd, sizeof(new_cwd) - 1);
-            new_cwd[sizeof(new_cwd) - 1] = '\0';
-            size_t cwd_len = strlen(new_cwd);
-            if (cwd_len < sizeof(new_cwd) - 1) {
-                new_cwd[cwd_len] = '/';
-                strncpy(new_cwd + cwd_len + 1, path, sizeof(new_cwd) - cwd_len - 2);
-                new_cwd[sizeof(new_cwd) - 1] = '\0';
-            }
-        }
-    }
-
-    /* Open and confirm it's actually a directory before committing the cd. */
-    fd = vfs_open(new_cwd, O_RDONLY, 0);
-    if (fd < 0) {
-        kprintf("cd: %s: No such file or directory\n", path);
+    if (!resolve_path(argc > 1 ? argv[1] : "/", path)) {
         return -1;
     }
-    {
-        vfs_file_t *file = vfs_fd_to_file(fd);
-        if (file == NULL || file->inode == NULL ||
-            file->inode->type != VFS_FILE_DIRECTORY) {
-            vfs_close(fd);
-            kprintf("cd: %s: Not a directory\n", path);
-            return -1;
-        }
+    if (!is_directory(path)) {
+        kprintf("cd: %s: No such directory\n", argv[1]);
+        return -1;
     }
-    vfs_close(fd);
-
-    /* Update current working directory */
-    strncpy(cwd, new_cwd, sizeof(cwd) - 1);
-    cwd[sizeof(cwd) - 1] = '\0';
-
-    /* Normalize path (remove trailing slash unless it's root) */
-    size_t len = strlen(cwd);
-    if (len > 1 && cwd[len - 1] == '/') {
-        cwd[len - 1] = '\0';
-    }
-
+    strcpy(cwd, path);
     return 0;
 }
 
@@ -1139,75 +1052,112 @@ static int cmd_pwd(int argc, char **argv)
     return 0;
 }
 
+/* Remove path and everything in it. The names inside are put on the end of path
+ * and taken off again. */
+static bool remove_tree(char path[MAX_PATH_LEN])
+{
+    size_t length = strlen(path);
+    vfs_dirent_t entry;
+
+    if (!is_directory(path)) {
+        return vfs_unlink(path) == 0;
+    }
+    while (1) {
+        int fd = vfs_open(path, O_RDONLY, 0);
+        bool more = vfs_readdir(fd, &entry) == 0;
+        vfs_close(fd);
+        if (!more) {
+            return vfs_rmdir(path) == 0;
+        }
+        if (length + 1 + strlen(entry.name) >= MAX_PATH_LEN) {
+            return false;
+        }
+        path[length] = '/';
+        strcpy(path + length + 1, entry.name);
+        bool removed = remove_tree(path);
+        path[length] = '\0';
+        if (!removed) {
+            return false;
+        }
+    }
+}
+
 /**
  * rm - Remove file or directory
  */
 static int cmd_rm(int argc, char **argv)
 {
-    int ret;
-    int arg_idx = 1;
-    int recursive = 0;
-    int force = 0;
+    char path[MAX_PATH_LEN];
+    vfs_inode_t *inode;
+    bool recursive = false, force = false;
+    int arg = 1;
 
-    if (argc < 2) {
-        kprintf("Usage: rm [-rf] <file|directory>\n");
-        return -1;
-    }
-
-    /* Parse flags */
-    while (arg_idx < argc && argv[arg_idx][0] == '-') {
-        char *flag = argv[arg_idx];
-
-        /* Skip the '-' */
-        flag++;
-
-        /* Parse each character in the flag */
-        while (*flag != '\0') {
+    for (; arg < argc && argv[arg][0] == '-'; arg++) {
+        for (const char *flag = argv[arg] + 1; *flag != '\0'; flag++) {
             if (*flag == 'r') {
-                recursive = 1;
+                recursive = true;
             } else if (*flag == 'f') {
-                force = 1;
+                force = true;
             } else {
                 kprintf("rm: invalid option -- '%c'\n", *flag);
-                kprintf("Usage: rm [-rf] <file|directory>\n");
                 return -1;
             }
-            flag++;
         }
-
-        arg_idx++;
     }
-
-    /* Check if we have a file/directory argument */
-    if (arg_idx >= argc) {
+    if (arg >= argc) {
         kprintf("Usage: rm [-rf] <file|directory>\n");
         return -1;
     }
+    if (!resolve_path(argv[arg], path)) {
+        return -1;
+    }
 
-    /* Get the file/directory to remove and resolve path */
-    const char *target = resolve_path(argv[arg_idx]);
-
-    /* Try to remove as file first */
-    ret = vfs_unlink(target);
-    if (ret < 0) {
-        /* If unlink failed, try rmdir if recursive flag is set */
-        if (recursive) {
-            ret = vfs_rmdir(target);
-            if (ret < 0 && !force) {
-                kprintf("rm: cannot remove '%s': Directory not empty or no such file\n", target);
-                return -1;
-            }
-        } else if (!force) {
-            kprintf("rm: cannot remove '%s': Is a directory (use -r)\n", target);
-            return -1;
+    if (vfs_path_lookup(path, &inode) < 0) {
+        if (force) {
+            return 0;
         }
+        kprintf("rm: %s: No such file or directory\n", argv[arg]);
+        return -1;
     }
-
-    if (ret == 0) {
-        kprintf("Removed: %s\n", target);
+    if (inode->type == VFS_FILE_DIRECTORY && !recursive) {
+        kprintf("rm: %s: Is a directory (use -r)\n", argv[arg]);
+        return -1;
     }
-
+    if (strcmp(path, "/") == 0 || !remove_tree(path)) {
+        kprintf("rm: cannot remove '%s'\n", path);
+        return -1;
+    }
+    kprintf("Removed: %s\n", path);
     return 0;
+}
+
+/* The two paths of cp and mv. A destination that is a directory means a file of
+ * the same name inside it. */
+static bool resolve_two(int argc, char **argv, char from[MAX_PATH_LEN], char to[MAX_PATH_LEN])
+{
+    vfs_inode_t *inode;
+
+    if (argc < 3) {
+        kprintf("Usage: %s <source> <destination>\n", argv[0]);
+        return false;
+    }
+    if (!resolve_path(argv[1], from) || !resolve_path(argv[2], to)) {
+        return false;
+    }
+    if (vfs_path_lookup(from, &inode) < 0) {
+        kprintf("%s: %s: No such file or directory\n", argv[0], argv[1]);
+        return false;
+    }
+    if (is_directory(to)) {
+        const char *name = strrchr(from, '/');
+        size_t length = strcmp(to, "/") == 0 ? 0 : strlen(to);
+        if (length + strlen(name) >= MAX_PATH_LEN) {
+            kprintf("that path is too long\n");
+            return false;
+        }
+        strcpy(to + length, name);
+    }
+    return true;
 }
 
 /**
@@ -1215,55 +1165,35 @@ static int cmd_rm(int argc, char **argv)
  */
 static int cmd_cp(int argc, char **argv)
 {
-    int src_fd, dst_fd;
+    char from[MAX_PATH_LEN], to[MAX_PATH_LEN];
     char buffer[512];
-    ssize_t bytes_read, bytes_written;
-    const char *src_path, *dst_path;
+    ssize_t bytes_read;
 
-    if (argc < 3) {
-        kprintf("Usage: cp <source> <destination>\n");
+    if (!resolve_two(argc, argv, from, to)) {
+        return -1;
+    }
+    if (is_directory(from)) {
+        kprintf("cp: %s: Is a directory\n", argv[1]);
+        return -1;
+    }
+    if (strcmp(from, to) == 0) {
+        kprintf("cp: %s and %s are the same file\n", argv[1], argv[2]);
         return -1;
     }
 
-    /* Resolve paths relative to cwd */
-    src_path = resolve_path(argv[1]);
-    dst_path = resolve_path(argv[2]);
-
-    /* Open source file */
-    src_fd = vfs_open(src_path, O_RDONLY, 0);
-    if (src_fd < 0) {
-        kprintf("cp: cannot open '%s': No such file\n", argv[1]);
+    int from_fd = vfs_open(from, O_RDONLY, 0);
+    int to_fd = vfs_open(to, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    bool copied = from_fd >= 0 && to_fd >= 0;
+    while (copied && (bytes_read = vfs_read(from_fd, buffer, sizeof(buffer))) > 0) {
+        copied = vfs_write(to_fd, buffer, (size_t)bytes_read) == bytes_read;
+    }
+    vfs_close(from_fd);
+    vfs_close(to_fd);
+    if (!copied) {
+        kprintf("cp: cannot write '%s'\n", to);
         return -1;
     }
-
-    /* Create destination file */
-    dst_fd = vfs_open(dst_path, O_CREAT | O_WRONLY, 0644);
-    if (dst_fd < 0) {
-        kprintf("cp: cannot create '%s'\n", argv[2]);
-        vfs_close(src_fd);
-        return -1;
-    }
-
-    /* Copy data */
-    while (1) {
-        bytes_read = vfs_read(src_fd, buffer, sizeof(buffer));
-        if (bytes_read <= 0) {
-            break;
-        }
-
-        bytes_written = vfs_write(dst_fd, buffer, bytes_read);
-        if (bytes_written < 0 || bytes_written != bytes_read) {
-            kprintf("cp: write error\n");
-            vfs_close(src_fd);
-            vfs_close(dst_fd);
-            return -1;
-        }
-    }
-
-    kprintf("Copied: %s -> %s\n", argv[1], argv[2]);
-
-    vfs_close(src_fd);
-    vfs_close(dst_fd);
+    kprintf("Copied: %s -> %s\n", from, to);
     return 0;
 }
 
@@ -1272,31 +1202,16 @@ static int cmd_cp(int argc, char **argv)
  */
 static int cmd_mv(int argc, char **argv)
 {
-    /* For now, implement as copy + delete */
-    int ret;
-    const char *src_path;
+    char from[MAX_PATH_LEN], to[MAX_PATH_LEN];
 
-    if (argc < 3) {
-        kprintf("Usage: mv <source> <destination>\n");
+    if (!resolve_two(argc, argv, from, to)) {
         return -1;
     }
-
-    /* Copy file */
-    char *cp_argv[] = {"cp", argv[1], argv[2]};
-    ret = cmd_cp(3, cp_argv);
-    if (ret < 0) {
+    if (vfs_rename(from, to) < 0) {
+        kprintf("mv: cannot move '%s' to '%s'\n", from, to);
         return -1;
     }
-
-    /* Delete source - resolve path */
-    src_path = resolve_path(argv[1]);
-    ret = vfs_unlink(src_path);
-    if (ret < 0) {
-        kprintf("mv: cannot remove '%s' after copy\n", argv[1]);
-        return -1;
-    }
-
-    kprintf("Moved: %s -> %s\n", argv[1], argv[2]);
+    kprintf("Moved: %s -> %s\n", from, to);
     return 0;
 }
 
@@ -1337,7 +1252,7 @@ static int cmd_save(int argc, char **argv)
     }
 
     kprintf("Filesystem saved successfully!\n");
-    kprintf("Changes will persist across reboots (stored on disk.img)\n\n");
+    kprintf("Changes will persist across reboots (stored in %s)\n\n", FS_IMAGE_FILENAME);
 
     return 0;
 }
@@ -1422,18 +1337,19 @@ static int cmd_irqinfo(int argc, char **argv)
  */
 static int cmd_edit(int argc, char **argv)
 {
-    const char *path;
+    char path[MAX_PATH_LEN];
 
     if (argc < 2) {
-        kprintf("Usage: edit <filename>\n");
-        kprintf("       vi <filename>\n");
+        kprintf("Usage: %s <filename>\n", argv[0]);
         return -1;
     }
-
-    /* Resolve path relative to cwd */
-    path = resolve_path(argv[1]);
-
-    /* Run the editor */
+    if (!resolve_path(argv[1], path)) {
+        return -1;
+    }
+    if (is_directory(path)) {
+        kprintf("%s: %s: Is a directory\n", argv[0], argv[1]);
+        return -1;
+    }
     editor_run(path);
 
     return 0;
@@ -1503,23 +1419,17 @@ static int cmd_time(int argc, char **argv)
  */
 static int cmd_hexdump(int argc, char **argv)
 {
-    int fd;
     unsigned char buffer[16];
     ssize_t bytes_read;
     size_t offset = 0;
-    const char *path;
     int i;
 
     if (argc < 2) {
         kprintf("Usage: hexdump <filename>\n");
         return -1;
     }
-
-    path = resolve_path(argv[1]);
-
-    fd = vfs_open(path, O_RDONLY, 0);
+    int fd = open_to_read("hexdump", argv[1]);
     if (fd < 0) {
-        kprintf(ANSI_RED "hexdump: cannot open '%s': No such file" ANSI_RESET "\n", argv[1]);
         return -1;
     }
 
@@ -1561,14 +1471,12 @@ static int cmd_hexdump(int argc, char **argv)
 
         offset += bytes_read;
 
-        /* Limit output to prevent flooding */
         if (offset >= 512) {
-            kprintf("... (truncated at 512 bytes, file may be larger)\n");
+            kprintf("... (only the first 512 bytes)\n");
             break;
         }
     }
-
-    kprintf("\nTotal: %u bytes\n\n", (unsigned int)offset);
+    kprintf("\n");
 
     vfs_close(fd);
     return 0;
@@ -1579,19 +1487,19 @@ static int cmd_hexdump(int argc, char **argv)
  */
 static int cmd_write(int argc, char **argv)
 {
-    int fd;
-    const char *path;
+    char path[MAX_PATH_LEN];
     int i;
 
     if (argc < 3) {
         kprintf("Usage: write <filename> <text...>\n");
-        kprintf("       Creates file and writes text to it\n");
+        kprintf("       Puts the text in the file and nothing else\n");
+        return -1;
+    }
+    if (!resolve_path(argv[1], path)) {
         return -1;
     }
 
-    path = resolve_path(argv[1]);
-
-    fd = vfs_open(path, O_CREAT | O_WRONLY, 0644);
+    int fd = vfs_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (fd < 0) {
         kprintf(ANSI_RED "write: cannot create '%s'" ANSI_RESET "\n", argv[1]);
         return -1;
@@ -1617,11 +1525,9 @@ static int cmd_write(int argc, char **argv)
  */
 static int cmd_grep(int argc, char **argv)
 {
-    int fd;
     char buffer[512];
     char line[256];
     ssize_t bytes_read;
-    const char *path;
     const char *pattern;
     int line_num = 0;
     int matches = 0;
@@ -1674,11 +1580,8 @@ static int cmd_grep(int argc, char **argv)
         return matches > 0 ? 0 : 1;
     }
 
-    path = resolve_path(argv[2]);
-
-    fd = vfs_open(path, O_RDONLY, 0);
+    int fd = open_to_read("grep", argv[2]);
     if (fd < 0) {
-        kprintf(ANSI_RED "grep: cannot open '%s': No such file" ANSI_RESET "\n", argv[2]);
         return -1;
     }
 
@@ -1816,12 +1719,17 @@ static int cmd_startx(int argc, char **argv)
  */
 static int cmd_run_elf(int argc, char **argv)
 {
+    char path[MAX_PATH_LEN];
+
     if (argc < 2) {
         kprintf("Usage: exec <path>\n");
         return -1;
     }
+    if (!resolve_path(argv[1], path)) {
+        return -1;
+    }
 
-    int status = elf_exec_file(resolve_path(argv[1]));
+    int status = elf_exec_file(path);
     if (status > 0) {
         kprintf("exit status %d\n", status);
     }
