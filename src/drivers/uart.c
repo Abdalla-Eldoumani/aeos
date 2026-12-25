@@ -123,6 +123,40 @@ char uart_getc(void)
     return rx_take();
 }
 
+int uart_read_key(void)
+{
+    char c = uart_getc();
+    if (c != '\x1b') {
+        return c;
+    }
+
+    /* An arrow is Escape, [ and a letter, and they arrive together. The Escape
+     * key comes alone, or before some other key. */
+    sleep_ms(20);
+    if (!uart_data_available() || rx_buf[rx_head] != '[') {
+        return c;
+    }
+    rx_take();
+    char code = uart_data_available() ? rx_take() : 0;
+    if (code >= '0' && code <= '9' && uart_data_available()) {
+        rx_take();      /* the ~ */
+    }
+    switch (code) {
+        case 'A': return UART_KEY_UP;
+        case 'B': return UART_KEY_DOWN;
+        case 'C': return UART_KEY_RIGHT;
+        case 'D': return UART_KEY_LEFT;
+        case '1':
+        case 'H': return UART_KEY_HOME;
+        case '4':
+        case 'F': return UART_KEY_END;
+        case '3': return UART_KEY_DELETE;
+        case '5': return UART_KEY_PAGE_UP;
+        case '6': return UART_KEY_PAGE_DOWN;
+        default:  return c;
+    }
+}
+
 bool uart_take_ctrl_c(void)
 {
     rx_fill();
