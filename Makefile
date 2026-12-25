@@ -25,6 +25,8 @@ endif
 BUILD_DIR   = build/$(CONFIG)
 INCLUDE_DIR = include
 
+VERSION = 1.0
+
 # Compiler flags
 CFLAGS  = -Wall -Wextra -Werror -nostdlib -ffreestanding -fno-builtin
 # C23, the default from GCC 15, reserves bool; types.h defines its own.
@@ -35,6 +37,7 @@ CFLAGS += -mcpu=cortex-a57 -march=armv8-a
 CFLAGS += -mgeneral-regs-only
 CFLAGS += -O2 -g
 CFLAGS += -MMD -MP
+CFLAGS += -DAEOS_VERSION='"$(VERSION)"'
 CFLAGS += -I$(INCLUDE_DIR)
 
 # DEBUG=1 prints klog_debug lines.
@@ -60,6 +63,7 @@ ASM_SOURCES = src/boot/boot.asm \
               src/proc/context.asm
 C_SOURCES   = src/kernel/main.c \
               src/kernel/kprintf.c \
+              src/kernel/panic.c \
               src/kernel/shell.c \
               src/kernel/editor.c \
               src/kernel/bootscreen.c \
@@ -74,11 +78,8 @@ C_SOURCES   = src/kernel/main.c \
               src/drivers/pl031.c \
               src/drivers/virtio_input.c \
               src/drivers/framebuffer.c \
-              src/drivers/dtb.c \
-              src/drivers/ramfb.c \
               src/drivers/virtio_gpu.c \
               src/drivers/virtio_net.c \
-              src/drivers/pflash.c \
               src/drivers/semihosting.c \
               src/mm/mm.c \
               src/mm/pmm.c \
@@ -124,17 +125,13 @@ USER_PROGRAMS = hello crash loop
 USER_OBJECTS  = $(USER_PROGRAMS:%=$(BUILD_DIR)/user/%_elf.o)
 ALL_OBJECTS  += $(USER_OBJECTS)
 
-# Generated symbol table for the in-kernel backtrace. See the "Symbol table
-# two-pass build" comment near the link rules.
+# The tables for the backtrace, and the empty ones for the first link
 SYMBOLS_C       = $(BUILD_DIR)/kernel/symbol_data.c
 SYMBOLS_STUB_C  = $(BUILD_DIR)/kernel/symbol_data_stub.c
 SYMBOLS_OBJ     = $(BUILD_DIR)/kernel/symbol_data.o
 SYMBOLS_STUB_O  = $(BUILD_DIR)/kernel/symbol_data_stub.o
 KERNEL_STAGE1   = $(BUILD_DIR)/kernel-stage1.elf
 
-# Generated addr->file:line table for the in-kernel backtrace, the line sibling
-# of the symbol table. It rides the SAME two-pass: generated from
-# kernel-stage1.elf and linked into kernel.elf in pass 2.
 LINES_C         = $(BUILD_DIR)/kernel/line_data.c
 LINES_STUB_C    = $(BUILD_DIR)/kernel/line_data_stub.c
 LINES_OBJ       = $(BUILD_DIR)/kernel/line_data.o
@@ -147,26 +144,12 @@ KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 all: $(KERNEL_ELF)
 
 # ----------------------------------------------------------------------------
-# Symbol table two-pass build
+# Linking twice
 #
-# The in-kernel backtrace prints "<name>+0x<offset>" for each saved LR, which
-# requires linking a sorted address-to-name table into the kernel itself.
-# Linking that table changes the kernel image (the table lives in .rodata),
-# so we cannot generate it from the same ELF we want to ship. The pipeline:
-#
-#   1. Link kernel-stage1.elf with an empty stub symbol table, just to get
-#      stable addresses for every function.
-#   2. Run scripts/gen-symbols.sh on kernel-stage1.elf to emit the real
-#      symbol_data.c.
-#   3. Compile symbol_data.c and re-link kernel.elf with the real table.
-#
-# Function addresses are stable across the two passes because the symbol
-# table lives in .rodata, which sits AFTER .text in linker.ld; growing it
-# does not shift any code.
-#
-# The addr->file:line table (line_data.c, scripts/gen-lines.py) rides the same
-# two-pass for the same reason: it is also a .rodata table generated from
-# kernel-stage1.elf, so it does not move a function address either.
+# When the kernel crashes it prints function names and source lines from two
+# tables inside itself. They are made from a kernel that is already linked, so it
+# is linked once with empty tables, and again with the real ones. No function
+# moves between the two, because the tables come after the code (see linker.ld).
 # ----------------------------------------------------------------------------
 
 $(KERNEL_ELF): $(ALL_OBJECTS) $(SYMBOLS_OBJ) $(LINES_OBJ)
