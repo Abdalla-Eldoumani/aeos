@@ -345,7 +345,7 @@ void secondary_main(void)
      * dormant scheduler stays asleep. wfe sleeps until an event wakes it, then
      * loops back to sleep. */
     for (;;) {
-        __asm__ volatile("wfe");
+        __asm__ volatile("wfi");
     }
 }
 
