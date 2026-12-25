@@ -8,9 +8,12 @@
 #include <aeos/kprintf.h>
 #include <aeos/uart.h>
 #include <aeos/string.h>
+#include <aeos/process.h>
 #include <aeos/scheduler.h>
+#include <aeos/smp.h>
 #include <aeos/pmm.h>
 #include <aeos/heap.h>
+#include <aeos/interrupts.h>
 #include <aeos/framebuffer.h>
 #include <aeos/vfs.h>
 #include <aeos/ramfs.h>
@@ -22,9 +25,6 @@
 #include <aeos/exec.h>
 #include <aeos/net.h>
 #include <aeos/virtio_net.h>
-
-/* External symbols from vectors.asm */
-extern uint64_t exception_counters[16];
 
 /* ANSI escape color codes for terminal output */
 #define ANSI_RESET     "\033[0m"
@@ -178,6 +178,7 @@ static int cmd_grep(int argc, char **argv);
 static int cmd_exit(int argc, char **argv);
 static int cmd_startx(int argc, char **argv);
 static int cmd_run_elf(int argc, char **argv);
+static int cmd_spin(int argc, char **argv);
 static int cmd_kill(int argc, char **argv);
 static int cmd_ping(int argc, char **argv);
 
@@ -214,10 +215,11 @@ static const shell_cmd_t builtin_commands[] = {
     {"hexdump", cmd_hexdump, "Hex dump of file contents"},
     {"write",   cmd_write,   "Write text to file"},
     {"grep",    cmd_grep,    "Search for pattern in file"},
-    {"exit",    cmd_exit,    "Exit the shell"},
+    {"exit",    cmd_exit,    "Turn the machine off"},
     {"startx",  cmd_startx,  "Start graphical desktop environment"},
     {"exec",    cmd_run_elf, "Load and run a static ELF64 at EL0"},
-    {"kill",    cmd_kill,    "Kill a process by PID"},
+    {"spin",    cmd_spin,    "Start a thread that never gives up the CPU"},
+    {"kill",    cmd_kill,    "End a process by PID"},
     {"ping",    cmd_ping,    "Ping an IPv4 host (ICMP echo)"},
     {NULL,      NULL,        NULL}
 };
@@ -518,10 +520,6 @@ int shell_readline(char *buf, int maxlen)
     char c;
 
     while (1) {
-        while (!uart_data_available()) {
-            net_poll();
-            __asm__ volatile("wfi");
-        }
         c = uart_getc();
 
         if (c == '\r' || c == '\n') {
@@ -821,48 +819,27 @@ static int cmd_echo(int argc, char **argv)
  */
 static int cmd_ps(int argc, char **argv)
 {
+    static const char *const states[] = {
+        [PROCESS_READY] = "READY", [PROCESS_RUNNING] = "RUNNING",
+        [PROCESS_BLOCKED] = "SLEEPING", [PROCESS_ZOMBIE] = "ZOMBIE",
+    };
+    static process_info_t list[32];
     scheduler_stats_t stats;
     (void)argc;
     (void)argv;
 
+    uint32_t count = process_list(list, 32);
     scheduler_get_stats(&stats);
 
-    kprintf("\nProcess Information:\n");
-    kprintf("  Total processes:   %u\n", stats.total_processes);
-    kprintf("  Running processes: %u\n", stats.running_processes);
-    kprintf("  Context switches:  %llu\n", stats.context_switches);
-
-    /* Per-process listing from the SCHEDULER-INDEPENDENT registry (reg_next),
-     * so it shows kernel threads/idle and any loaded EL0 process without
-     * touching the run queue. The CPU column is p->last_cpu (the core a process
-     * last ran on / was last touched on): core 0 for the primary's processes,
-     * cores 1..3 for the per-core idle markers (idle/cpuN, which carry their
-     * represented core). It records the LAST core to touch a PCB, NOT live
-     * cross-core scheduling (bounded scope).
-     *
-     * TICKS is the REAL p->total_time, incremented on every 100 Hz timer tick by
-     * scheduler_tick. In the bounded scope the scheduler is dormant and idle
-     * (PID 1) is current throughout, so the ticks accrue on idle - honest: idle
-     * IS the running process most of the time. HEAP_B is p->heap_bytes, the bytes
-     * ATTRIBUTABLE to the PCB (its struct + stack + fd table), NOT a global heap
-     * profile - the kernel heap is shared and kmalloc has no owner. Both columns
-     * are (uint32_t)-cast: the values are small (ticks count slowly, attributed
-     * bytes are a few KB) and the kprintf has no l/ll length modifier. */
-    kprintf("\n  PID  CPU  STATE      TICKS    HEAP_B   NAME\n");
-    for (process_t *p = process_registry_head(); p != NULL; p = p->reg_next) {
-        const char *st;
-        switch (p->state) {
-            case PROCESS_READY:   st = "READY";   break;
-            case PROCESS_RUNNING: st = "RUNNING"; break;
-            case PROCESS_BLOCKED: st = "BLOCKED"; break;
-            case PROCESS_ZOMBIE:  st = "ZOMBIE";  break;
-            default:              st = "?";        break;
-        }
-        kprintf("  %-4u %-3u %-10s %-8u %-8u %s\n",
-                (uint32_t)p->pid, (uint32_t)p->last_cpu, st,
-                (uint32_t)p->total_time, (uint32_t)p->heap_bytes, p->name);
+    kprintf("%u processes, %llu context switches\n\n", count, stats.context_switches);
+    kprintf("%5s %3s  %-8s %8s %8s  %s\n", "PID", "CPU", "STATE", "TICKS", "HEAP_B", "NAME");
+    for (uint32_t i = 0; i < count && i < 32; i++) {
+        kprintf("%5llu %3u  %-8s %8llu %8llu  %s\n", list[i].pid, list[i].cpu,
+                states[list[i].state], list[i].total_time, list[i].heap_bytes, list[i].name);
     }
-    kprintf("\n");
+    if (count > 32) {
+        kprintf("and %u more\n", count - 32);
+    }
 
     return 0;
 }
@@ -883,22 +860,22 @@ static int cmd_meminfo(int argc, char **argv)
     kprintf("\nMemory Information:\n\n");
 
     kprintf("Physical Memory (PMM):\n");
-    kprintf("  Total pages:  %u (%u MB)\n",
+    kprintf("  Total pages:  %llu (%llu MB)\n",
             pmm_stats.total_pages,
             pmm_stats.total_pages * 4 / 1024);
-    kprintf("  Used pages:   %u (%u MB)\n",
+    kprintf("  Used pages:   %llu (%llu MB)\n",
             pmm_stats.used_pages,
             pmm_stats.used_pages * 4 / 1024);
-    kprintf("  Free pages:   %u (%u MB)\n",
+    kprintf("  Free pages:   %llu (%llu MB)\n",
             pmm_stats.free_pages,
             pmm_stats.free_pages * 4 / 1024);
 
     kprintf("\nKernel Heap:\n");
-    kprintf("  Total size:   %u KB\n", heap_stats.total_size / 1024);
-    kprintf("  Used:         %u bytes\n", heap_stats.used_size);
-    kprintf("  Free:         %u KB\n", heap_stats.free_size / 1024);
-    kprintf("  Allocations:  %u\n", heap_stats.num_allocs);
-    kprintf("  Frees:        %u\n", heap_stats.num_frees);
+    kprintf("  Total size:   %llu KB\n", heap_stats.total_size / 1024);
+    kprintf("  Used:         %llu bytes\n", heap_stats.used_size);
+    kprintf("  Free:         %llu KB\n", heap_stats.free_size / 1024);
+    kprintf("  Allocations:  %llu\n", heap_stats.num_allocs);
+    kprintf("  Frees:        %llu\n", heap_stats.num_frees);
 
     kprintf("\n");
     return 0;
@@ -1789,23 +1766,15 @@ static int cmd_grep(int argc, char **argv)
 }
 
 /**
- * exit - Exit shell
+ * exit - Turn the machine off
  */
 static int cmd_exit(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
 
-    kprintf("\nExiting shell...\n");
-    kprintf("System halted.\n");
-    kprintf("\nPress Ctrl+A then X to exit QEMU\n");
-
-    /* Halt in infinite loop */
-    while (1) {
-        __asm__ volatile("wfi");
-    }
-
-    return 0;
+    kprintf("Bye.\n");
+    smp_power_off();
 }
 
 /**
@@ -1852,23 +1821,38 @@ static int cmd_run_elf(int argc, char **argv)
         return -1;
     }
 
-    const char *path = resolve_path(argv[1]);
-    int ret = elf_exec_file(path);
-    if (ret < 0) {
-        kprintf("exec: %s: failed to load (%d)\n", argv[1], ret);
+    int status = elf_exec_file(resolve_path(argv[1]));
+    if (status > 0) {
+        kprintf("exit status %d\n", status);
+    }
+    return status;
+}
+
+static void spin_forever(void)
+{
+    while (1) {
+        __asm__ volatile("nop");
+    }
+}
+
+/**
+ * spin - Something for the scheduler to take the CPU from
+ */
+static int cmd_spin(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    uint64_t pid = process_create(spin_forever, "spin", true);
+    if (pid == 0) {
         return -1;
     }
-
+    kprintf("thread %llu is spinning. ps shows its ticks, kill %llu ends it\n", pid, pid);
     return 0;
 }
 
 /**
- * kill - Set the kill flag on a registered process by PID.
- *
- * Parses a decimal PID (no libc strtoull; rejects non-digit input) and calls
- * process_kill, which sets kill_requested on the matching registry PCB. The flag
- * is honored at the target's next EL0 syscall boundary (a registered
- * process is reaped at its next svc, not preemptively from a second prompt).
+ * kill - End a thread or a user program by pid
  */
 static int cmd_kill(int argc, char **argv)
 {
@@ -1893,14 +1877,12 @@ static int cmd_kill(int argc, char **argv)
         pid = pid * 10 + (uint64_t)(*c - '0');
     }
 
-    int ret = process_kill(pid);
-    if (ret == 0) {
-        kprintf("kill: signaled pid %u\n", (uint32_t)pid);
-        return 0;
+    if (process_kill(pid) != 0) {
+        kprintf("kill: %s\n", process_alive(pid) ? "that one belongs to the kernel"
+                                                 : "no such process");
+        return -1;
     }
-
-    kprintf("kill: no process with pid %u\n", (uint32_t)pid);
-    return -1;
+    return 0;
 }
 
 /**
