@@ -10,37 +10,27 @@
 #include <aeos/vfs.h>
 #include <aeos/types.h>
 
-/* Maximum file size in ramfs (256 KB) */
 #define RAMFS_MAX_FILE_SIZE  (256 * 1024)
+#define RAMFS_MAX_FILES      64     /* per directory */
 
-/* Maximum files per directory */
-#define RAMFS_MAX_FILES      64
-
-/* RAM filesystem directory entry (internal) */
 typedef struct ramfs_dirent {
-    char name[64];              /* Entry name */
-    struct vfs_inode *inode;    /* Pointer to child inode */
-    struct ramfs_dirent *next;  /* Next entry */
+    char name[MAX_FILENAME_LEN];
+    vfs_inode_t *inode;
+    struct ramfs_dirent *next;
 } ramfs_dirent_t;
 
-/* RAM filesystem inode data */
+/* What fs_data of a ramfs inode points at */
 typedef struct ramfs_inode {
-    char *data;                 /* File data buffer */
-    size_t data_size;           /* Allocated data size */
-    ramfs_dirent_t *entries;    /* Directory entries (if directory) */
-    size_t num_entries;         /* Number of entries */
+    char *data;                 /* A file's contents */
+    size_t data_size;           /* Room in data. The file's size is in the inode. */
+    ramfs_dirent_t *entries;    /* A directory's entries, oldest first */
+    size_t num_entries;
 } ramfs_inode_t;
 
 /**
- * Initialize ramfs filesystem
- * @return Pointer to ramfs filesystem structure
+ * Make an empty filesystem. Returns NULL when there is no memory.
  */
 vfs_filesystem_t *ramfs_create(void);
-
-/**
- * Destroy ramfs filesystem
- */
-void ramfs_destroy(vfs_filesystem_t *fs);
 
 #endif /* AEOS_RAMFS_H */
 
