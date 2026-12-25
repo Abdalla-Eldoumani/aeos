@@ -1,37 +1,13 @@
 /* ============================================================================
  * AEOS - Abdalla's Educational Operating System
  * File: include/aeos/net.h
- * Description: Minimal Ethernet/ARP/IPv4/ICMP stack interface (FEAT-05)
- *
- * The protocol half of the network path: device-independent framing on top of
- * the poll-driven net_tx/net_rx_poll primitives in src/drivers/virtio_net.c.
- * It owns the byte-exact header layouts, the integer-only byte-swap helpers,
- * the one's-complement Internet checksum, the bounds-safe RX dispatch, and the
- * ARP-resolve / ICMP-echo build+send helpers. No TCP/UDP/DHCP/routing.
- *
- * On-the-wire byte order is BIG-endian; the kernel is little-endian, so every
- * multi-byte field is swapped through htons/htonl or accessed byte-at-a-time.
- * Everything here is integer-only - no FP/SIMD - so it survives the build's
- * -mgeneral-regs-only constraint (CPACR_EL1 does not permit Q-register use).
+ * Description: Ethernet, ARP, IPv4 and ICMP echo: header layouts and interface
  * ============================================================================ */
 
 #ifndef AEOS_NET_H
 #define AEOS_NET_H
 
 #include <aeos/types.h>
-
-/* --------------------------------------------------------------------------
- * Byte-swap helpers (integer-only; safe under -mgeneral-regs-only).
- * Network order is big-endian. On this little-endian kernel htons==ntohs and
- * htonl==ntohl (the swap is its own inverse). Validated against a live probe.
- * -------------------------------------------------------------------------- */
-static inline uint16_t htons(uint16_t v) { return (uint16_t)((v << 8) | (v >> 8)); }
-static inline uint16_t ntohs(uint16_t v) { return htons(v); }
-static inline uint32_t htonl(uint32_t v) {
-    return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) |
-           ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
-}
-static inline uint32_t ntohl(uint32_t v) { return htonl(v); }
 
 /* --------------------------------------------------------------------------
  * Ethernet header (14 bytes). off 0 dst MAC[6], off 6 src MAC[6],
@@ -64,7 +40,6 @@ static inline uint32_t ntohl(uint32_t v) { return htonl(v); }
 #define ARP_HLEN_ETHERNET  6
 #define ARP_PLEN_IPV4      4
 
-/* The full Ethernet+ARP frame: 14 + 28 = 42 bytes. (Probe sent 42, got a reply.) */
 #define ARP_FRAME_LEN      (ETH_HDR_LEN + ARP_LEN)
 
 /* --------------------------------------------------------------------------
@@ -99,11 +74,8 @@ static inline uint32_t ntohl(uint32_t v) { return htonl(v); }
 #define ICMP_TYPE_ECHO_REQUEST 8
 #define ICMP_TYPE_ECHO_REPLY   0
 
-/* --------------------------------------------------------------------------
- * Static config (slirp defaults, verified against QEMU). 4-byte arrays in wire
- * (network) byte order so they drop straight into the packet via memcpy - no
- * htonl needed at the call site. Our IP 10.0.2.15, gateway 10.0.2.2.
- * -------------------------------------------------------------------------- */
+/* The addresses QEMU's user-mode network gives out: 10.0.2.15 for us, and
+ * 10.0.2.2 for the gateway. */
 #define OUR_IP_0 10
 #define OUR_IP_1 0
 #define OUR_IP_2 2
@@ -116,82 +88,42 @@ static inline uint32_t ntohl(uint32_t v) { return htonl(v); }
 #define MAC_ADDR_LEN 6
 
 /**
- * 16-bit one's-complement Internet checksum over data[0..len). Pure (no I/O).
- * Used for BOTH the 20-byte IPv4 header and the ICMP message. Zero the
- * checksum field first, compute over the span, store the result big-endian.
- * Validated against a live probe.
- * @return the folded one's-complement of the 16-bit big-endian sum.
+ * The Internet checksum of data, for an IPv4 header or an ICMP message. Its own
+ * field has to be zero while it is computed.
  */
 uint16_t inet_csum(const uint8_t *data, uint32_t len);
 
 /**
- * Build an ARP reply (opcode 2) for a valid inbound ARP request. PURE: no
- * net_tx, no logging - so a headless unit test can feed a synthetic request
- * and assert the exact reply bytes (the non-vacuous ARP proof, since
- * slirp never ARPs the guest).
- *
- * Writes a 42-byte reply into out only when the request is well-formed AND its
- * target IP equals our_ip: Ethernet dst = the requester's sender MAC, src =
- * our_mac, ethertype 0x0806; ARP opcode 2, sender = our_mac/our_ip, target =
- * the requester's sender MAC/IP.
- *
- * @param req      the inbound Ethernet+ARP frame.
- * @param req_len  its length in bytes.
- * @param our_mac  our 6-byte MAC.
- * @param our_ip   our 4-byte IP (wire order).
- * @param out      a caller buffer of at least ARP_FRAME_LEN bytes.
- * @return ARP_FRAME_LEN (42) on a written reply; 0 WITHOUT writing if req_len
- *         < 42, the ethertype is not ARP, the opcode is not a request, or the
- *         target IP != our_ip.
+ * If req is an ARP request for our_ip, write the reply into out, which holds
+ * ARP_FRAME_LEN bytes, and return that length. For anything else return 0 and
+ * leave out alone.
  */
 int arp_build_reply(const uint8_t *req, uint32_t req_len,
                     const uint8_t our_mac[6], const uint8_t our_ip[4],
                     uint8_t *out);
 
 /**
- * Parse one inbound Ethernet frame and act on it. BOUNDS-CHECKS at every layer
- * (len >= 14 before the ethertype; ARP len >= 42; IPv4 IHL and total-length
- * validated against len before indexing the ICMP payload) and DROPS any
- * malformed/short/inconsistent frame - it never reads past len or faults
- * (reaching the WM loop dominates). Answers an ARP request for our IP,
- * answers an ICMP echo request to our IP, and matches an ICMP echo reply
- * against the pending ping (under net_lock).
- * @param frame the received Ethernet frame (no virtio_net_hdr).
- * @param len   its length in bytes.
+ * Act on a received Ethernet frame: answer ARP and ping, take the replies we are
+ * waiting for, and drop the rest.
  */
 void net_rx_dispatch(const uint8_t *frame, uint32_t len);
 
 /**
- * Broadcast an ARP request for target_ip and bounded-poll for the reply.
- * Bounded in BOTH builds (a uptime-ms deadline in production, a spin-count
- * under TEST_BUILD) - never an infinite wait.
- * @param target_ip the 4-byte target IP (wire order).
- * @param out_mac    out: the resolved 6-byte MAC on success.
- * @return 0 + out_mac on success, -1 on the bounded-wait expiry or no device.
+ * Ask who has target_ip and wait up to two seconds for the answer. Returns 0 and
+ * the address, or -1.
  */
 int arp_resolve(const uint8_t target_ip[4], uint8_t out_mac[6]);
 
 /**
- * Build Ethernet+IPv4+ICMP(type 8 echo request) with correct IPv4 and ICMP
- * checksums and net_tx it.
- * @param dst_ip  the 4-byte destination IP (wire order).
- * @param dst_mac the 6-byte next-hop MAC.
- * @param id      the ICMP identifier.
- * @param seq     the ICMP sequence number.
- * @return 0 on a successful net_tx, -1 otherwise.
- */
-int icmp_send_echo(const uint8_t dst_ip[4], const uint8_t dst_mac[6],
-                   uint16_t id, uint16_t seq);
-
-/**
- * The bounded ping driver. Resolves the next hop, sends one ICMP echo with a
- * fresh id+seq (set under net_lock), and bounded-polls for the matching reply.
- * Never infinite. The shell command / boot demo / tests call this.
- * @param dst_ip the 4-byte destination IP (wire order).
- * @return 0 on a matched echo reply; -1 on timeout, ARP failure, or no device.
+ * Send one ping and wait up to two seconds for the answer. Returns 0 if it came,
+ * -1 if not or if there is no network device.
  */
 int net_ping(const uint8_t dst_ip[4]);
 
-void net_poll(void);
+/**
+ * Start the thread that receives frames. Without it nothing above gets an
+ * answer.
+ */
+void net_start(void);
 
 #endif /* AEOS_NET_H */
