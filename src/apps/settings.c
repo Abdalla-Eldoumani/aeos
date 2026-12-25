@@ -5,182 +5,77 @@
  * ============================================================================ */
 
 #include <aeos/apps/settings.h>
+#include <aeos/framebuffer.h>
+#include <aeos/heap.h>
+#include <aeos/pmm.h>
+#include <aeos/string.h>
+#include <aeos/theme.h>
+#include <aeos/timer.h>
 #include <aeos/window.h>
 #include <aeos/wm.h>
-#include <aeos/heap.h>
-#include <aeos/timer.h>
-#include <aeos/process.h>
-#include <aeos/string.h>
-#include <aeos/kprintf.h>
-#include <aeos/theme.h>
 
-/* Colors */
-#define SETTINGS_BG         THEME_SURFACE_1
-#define SETTINGS_SECTION_BG THEME_SURFACE_2
-#define SETTINGS_LABEL      THEME_TEXT_SECONDARY
-#define SETTINGS_VALUE      THEME_TEXT_PRIMARY
-#define SETTINGS_HEADER     THEME_ACCENT
+#define WIDTH   350
+#define HEIGHT  251
 
-/* Forward declarations */
-static void settings_paint(window_t *win);
-static void settings_close(window_t *win);
+#define PAD     10
+#define HEADING 24
+#define ROW     14
 
-/**
- * Format memory size
- */
-static void format_size(char *buf, size_t size, uint64_t bytes)
+/* A panel with room for this many rows. Returns where the first one goes. */
+static int32_t panel(window_t *win, int32_t y, const char *heading, int rows)
 {
-    if (bytes >= 1024 * 1024) {
-        snprintf(buf, size, "%u MB", (uint32_t)(bytes / (1024 * 1024)));
-    } else if (bytes >= 1024) {
-        snprintf(buf, size, "%u KB", (uint32_t)(bytes / 1024));
-    } else {
-        snprintf(buf, size, "%u B", (uint32_t)bytes);
-    }
+    window_fill_rect(win, PAD, y, win->client_width - 2 * PAD, HEADING + rows * ROW + 10, THEME_SURFACE_2);
+    window_puts_large(win, 2 * PAD, y + 5, heading, THEME_ACCENT, THEME_SURFACE_2);
+    return y + HEADING + 4;
 }
 
-/**
- * Create settings window
- */
-settings_t *settings_create(void)
+static int32_t row(window_t *win, int32_t y, const char *label, const char *value)
 {
-    settings_t *settings;
-
-    settings = (settings_t *)kmalloc(sizeof(settings_t));
-    if (!settings) {
-        return NULL;
-    }
-
-    memset(settings, 0, sizeof(settings_t));
-
-    /* Create window */
-    settings->window = window_create("Settings", 200, 100, 350, 280,
-                                      WINDOW_FLAG_VISIBLE);
-    if (!settings->window) {
-        kfree(settings);
-        return NULL;
-    }
-
-    /* Set callbacks */
-    settings->window->on_paint = settings_paint;
-    settings->window->on_close = settings_close;
-    settings->window->user_data = settings;
-
-    /* Register with window manager */
-    wm_register_window(settings->window);
-
-    return settings;
+    window_puts(win, 2 * PAD, y, label, THEME_TEXT_SECONDARY, THEME_SURFACE_2);
+    window_puts(win, 120, y, value, THEME_TEXT_PRIMARY, THEME_SURFACE_2);
+    return y + ROW;
 }
 
-/**
- * Destroy settings
- */
-void settings_destroy(settings_t *settings)
-{
-    if (!settings) {
-        return;
-    }
-
-    kfree(settings);
-}
-
-/**
- * Draw settings content
- */
 static void settings_paint(window_t *win)
 {
-    heap_stats_t heap_stats;
-    char buf[64];
-    int32_t y = 10;
-    uint64_t uptime_sec;
-    uint32_t hours, minutes, seconds;
+    pmm_stats_t ram;
+    heap_stats_t heap;
+    char text[40];
+    uint64_t up = timer_get_uptime_sec();
+    int32_t y;
 
-    /* Clear background */
-    window_clear(win, SETTINGS_BG);
+    pmm_get_stats(&ram);
+    heap_get_stats(&heap);
 
-    /* Title */
-    window_puts_large(win, 10, y, "System Information", SETTINGS_HEADER, SETTINGS_BG);
-    y += 24;
+    window_clear(win, THEME_SURFACE_1);
 
-    /* Memory section */
-    window_fill_rect(win, 10, y, win->client_width - 20, 80, SETTINGS_SECTION_BG);
-    y += 8;
+    y = panel(win, PAD, "Memory", 2);
+    snprintf(text, sizeof(text), "%llu of %llu MB used",
+             ram.used_pages * 4 / 1024, ram.total_pages * 4 / 1024);
+    y = row(win, y, "RAM", text);
+    snprintf(text, sizeof(text), "%llu of %llu KB used", heap.used_size / 1024, heap.total_size / 1024);
+    y = row(win, y, "Heap", text);
 
-    window_puts_large(win, 20, y, "Memory", SETTINGS_HEADER, SETTINGS_SECTION_BG);
-    y += 18;
+    y = panel(win, y + 16, "System", 3);
+    y = row(win, y, "Arch", "ARMv8-A AArch64");
+    y = row(win, y, "CPU", "Cortex-A57");
+    snprintf(text, sizeof(text), "%llu:%02llu:%02llu", up / 3600, up / 60 % 60, up % 60);
+    y = row(win, y, "Uptime", text);
 
-    heap_get_stats(&heap_stats);
-
-    window_puts(win, 20, y, "Used:", SETTINGS_LABEL, SETTINGS_SECTION_BG);
-    format_size(buf, sizeof(buf), heap_stats.used_size);
-    window_puts(win, 120, y, buf, SETTINGS_VALUE, SETTINGS_SECTION_BG);
-    y += 14;
-
-    window_puts(win, 20, y, "Free:", SETTINGS_LABEL, SETTINGS_SECTION_BG);
-    format_size(buf, sizeof(buf), heap_stats.free_size);
-    window_puts(win, 120, y, buf, SETTINGS_VALUE, SETTINGS_SECTION_BG);
-    y += 14;
-
-    window_puts(win, 20, y, "Total:", SETTINGS_LABEL, SETTINGS_SECTION_BG);
-    format_size(buf, sizeof(buf), heap_stats.used_size + heap_stats.free_size);
-    window_puts(win, 120, y, buf, SETTINGS_VALUE, SETTINGS_SECTION_BG);
-    y += 24;
-
-    /* System section */
-    window_fill_rect(win, 10, y, win->client_width - 20, 80, SETTINGS_SECTION_BG);
-    y += 8;
-
-    window_puts_large(win, 20, y, "System", SETTINGS_HEADER, SETTINGS_SECTION_BG);
-    y += 18;
-
-    window_puts(win, 20, y, "Arch:", SETTINGS_LABEL, SETTINGS_SECTION_BG);
-    window_puts(win, 120, y, "ARMv8-A AArch64", SETTINGS_VALUE, SETTINGS_SECTION_BG);
-    y += 14;
-
-    window_puts(win, 20, y, "CPU:", SETTINGS_LABEL, SETTINGS_SECTION_BG);
-    window_puts(win, 120, y, "Cortex-A57", SETTINGS_VALUE, SETTINGS_SECTION_BG);
-    y += 14;
-
-    uptime_sec = timer_get_uptime_sec();
-    hours = uptime_sec / 3600;
-    minutes = (uptime_sec % 3600) / 60;
-    seconds = uptime_sec % 60;
-
-    window_puts(win, 20, y, "Uptime:", SETTINGS_LABEL, SETTINGS_SECTION_BG);
-    snprintf(buf, sizeof(buf), "%u:%02u:%02u", hours, minutes, seconds);
-    window_puts(win, 120, y, buf, SETTINGS_VALUE, SETTINGS_SECTION_BG);
-    y += 24;
-
-    /* Display section */
-    window_fill_rect(win, 10, y, win->client_width - 20, 50, SETTINGS_SECTION_BG);
-    y += 8;
-
-    window_puts_large(win, 20, y, "Display", SETTINGS_HEADER, SETTINGS_SECTION_BG);
-    y += 18;
-
-    window_puts(win, 20, y, "Resolution:", SETTINGS_LABEL, SETTINGS_SECTION_BG);
-    window_puts(win, 120, y, "640x480 @ 32bpp", SETTINGS_VALUE, SETTINGS_SECTION_BG);
+    y = panel(win, y + 16, "Display", 1);
+    snprintf(text, sizeof(text), "%ux%u, 32 bits a pixel", FB_WIDTH, FB_HEIGHT);
+    row(win, y, "Resolution", text);
 }
 
-/**
- * Handle close
- */
-static void settings_close(window_t *win)
+window_t *settings_create(void)
 {
-    settings_t *settings = (settings_t *)win->user_data;
-
-    /* Null callbacks before destroy so any in-flight event finds NULL */
-    win->on_paint = NULL;
-    win->on_key = NULL;
-    win->on_mouse = NULL;
-    win->on_close = NULL;
-
-    wm_unregister_window(win);
-    window_destroy(win);
-
-    if (settings) {
-        kfree(settings);
+    window_t *win = window_create("Settings", 200, 100, WIDTH, HEIGHT);
+    if (win == NULL) {
+        return NULL;
     }
+    win->on_paint = settings_paint;
+    wm_register_window(win);
+    return win;
 }
 
 /* ============================================================================
