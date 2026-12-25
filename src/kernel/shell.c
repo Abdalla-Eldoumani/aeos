@@ -88,19 +88,18 @@ static char cwd[MAX_PATH_LEN] = "/";
 /* ============================================================================
  * Shell pipes
  *
- * Built-ins always print via kprintf, so the cheapest way to capture one
- * stage's output for the next is to install a kprintf_output_hook that
- * appends each character to a small ring. The next stage reads back through
- * shell_pipe_readline and writes to its own (or the original) sink. Stages
- * run serially: there are no real pipes / processes here.
+ * The stages of a pipe run one after the other. Everything a stage prints goes
+ * through kprintf_output_hook into a buffer, and the next stage reads it back
+ * with shell_pipe_readline.
  * ============================================================================ */
-#define SHELL_PIPE_SIZE        256
+#define SHELL_PIPE_SIZE        16384
 #define SHELL_MAX_PIPE_STAGES  4
 
 typedef struct shell_pipe {
     char     buf[SHELL_PIPE_SIZE];
     uint32_t write_pos;
     uint32_t read_pos;
+    bool     full;
 } shell_pipe_t;
 
 static shell_pipe_t *shell_active_input  = NULL;
@@ -109,24 +108,21 @@ static shell_pipe_t *shell_active_output = NULL;
 static void shell_pipe_putc(char c)
 {
     shell_pipe_t *p = shell_active_output;
-    if (p != NULL && p->write_pos < SHELL_PIPE_SIZE) {
+    if (p == NULL) {
+        return;     /* another thread was printing when the pipe ended */
+    }
+    if (p->write_pos < SHELL_PIPE_SIZE) {
         p->buf[p->write_pos++] = c;
+    } else {
+        p->full = true;
     }
 }
 
-/**
- * Read one line from the active input pipe (set up by shell_run_line for
- * non-first pipe stages). Returns line length excluding terminator, 0 for
- * an empty line, -1 if the pipe has no more data.
- *
- * Built-ins that want pipe-input support call this when their argv has no
- * filename — see cmd_grep.
- */
 int shell_pipe_readline(char *buf, int max)
 {
     shell_pipe_t *p = shell_active_input;
 
-    if (p == NULL || buf == NULL || max <= 0 || p->read_pos >= p->write_pos) {
+    if (p == NULL || p->read_pos >= p->write_pos) {
         return -1;
     }
 
@@ -135,9 +131,6 @@ int shell_pipe_readline(char *buf, int max)
         char c = p->buf[p->read_pos++];
         if (c == '\n') {
             break;
-        }
-        if (c == '\r') {
-            continue;
         }
         buf[i++] = c;
     }
@@ -621,9 +614,7 @@ int shell_execute(int argc, char **argv)
 }
 
 /**
- * Run a single command line. Splits on `|` so `ls | grep foo` chains the
- * stages through ring-buffer pipes; without a `|` the line takes the same
- * tokenize-then-shell_execute path as before.
+ * Run a command line, which can be several commands with | between them
  */
 void shell_run_line(char *line)
 {
@@ -659,59 +650,37 @@ void shell_run_line(char *line)
         }
     }
 
-    /* Single command path: avoid the hook-juggling overhead. */
-    if (n_stages == 1) {
-        char *argv[SHELL_MAX_ARGS];
-        int argc;
-        shell_parse(stages[0], &argc, argv);
-        if (argc > 0) {
-            shell_execute(argc, argv);
-        }
-        return;
-    }
-
-    /* Pipe path: ping-pong between two ring buffers. */
-    shell_pipe_t pipes[2];
-    pipes[0].write_pos = pipes[0].read_pos = 0;
-    pipes[1].write_pos = pipes[1].read_pos = 0;
-
+    /* Each stage reads what the one before it wrote, so two are enough. */
+    static shell_pipe_t pipes[2];
     kprintf_hook_fn outer_hook = kprintf_output_hook;
-    shell_pipe_t *prev_output = NULL;
+    shell_pipe_t *in = NULL;
 
     for (int s = 0; s < n_stages; s++) {
-        bool is_last = (s == n_stages - 1);
-
-        shell_active_input = prev_output;
-
-        if (is_last) {
-            /* Final stage writes wherever the caller's kprintf was already
-             * pointing — UART for shell_run, GUI cell buffer for the
-             * terminal app. */
-            shell_active_output = NULL;
-            kprintf_output_hook = outer_hook;
-        } else {
-            shell_pipe_t *out = &pipes[s & 1];
+        shell_pipe_t *out = NULL;
+        if (s < n_stages - 1) {
+            out = &pipes[s & 1];
             out->write_pos = 0;
             out->read_pos = 0;
-            shell_active_output = out;
-            kprintf_output_hook = shell_pipe_putc;
+            out->full = false;
         }
+        shell_active_input = in;
+        shell_active_output = out;
+        kprintf_output_hook = out != NULL ? shell_pipe_putc : outer_hook;
 
         char *argv[SHELL_MAX_ARGS];
         int argc;
         shell_parse(stages[s], &argc, argv);
-        if (argc > 0) {
-            shell_execute(argc, argv);
-        }
+        shell_execute(argc, argv);
 
-        if (!is_last) {
-            prev_output = shell_active_output;
+        kprintf_output_hook = outer_hook;
+        if (out != NULL && out->full) {
+            kprintf("shell: only the first %u KB went through the pipe\n", SHELL_PIPE_SIZE / 1024);
         }
+        in = out;
     }
 
     shell_active_input = NULL;
     shell_active_output = NULL;
-    kprintf_output_hook = outer_hook;
 }
 
 /**
