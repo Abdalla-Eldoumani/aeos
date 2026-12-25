@@ -4,8 +4,8 @@
  * Description: Window Manager implementation
  * ============================================================================ */
 
-#include <aeos/net.h>
 #include <aeos/wm.h>
+#include <aeos/scheduler.h>
 #include <aeos/window.h>
 #include <aeos/event.h>
 #include <aeos/framebuffer.h>
@@ -701,14 +701,15 @@ static void reap_closing_windows(void)
     }
 }
 
+#define FRAME_MS 33
+
 /**
  * Main window manager loop
  */
 void wm_run(void)
 {
     event_t event;
-    uint64_t last_update = 0;
-    uint64_t now;
+    uint64_t last_frame = 0;
 
     klog_info("Starting window manager main loop");
 
@@ -716,7 +717,6 @@ void wm_run(void)
         /* Poll input devices */
         event_poll();
         virtio_input_poll();
-        net_poll();
 
         /* Process all pending events */
         while (event_pop(&event)) {
@@ -726,26 +726,20 @@ void wm_run(void)
         /* Reap any closing windows whose fade-out has completed */
         reap_closing_windows();
 
-        /* Render at ~30 FPS. The frame tick forces a full content redraw so
-         * live content advances WITHOUT an input event: the PL031 wall clock,
-         * window open/close animations, and the sysmon graph. The old code only
-         * re-rendered when an event had set needs_redraw, so between events the
-         * loop re-pushed a stale framebuffer - the clock froze and a freshly
-         * opened window sat on the first frame of its slide-in (the deep-blue
-         * open overlay at full alpha) until a drag set the flag again. A
-         * needs_redraw set by an event in between still updates immediately, so
-         * clicks stay sub-frame responsive. */
-        now = timer_get_uptime_ms();
-        if (now - last_update >= 33) {
+        /* 30 frames a second whether or not anything happened, for the clock,
+         * the animations and the graphs. Adding to the last time and not
+         * starting from now keeps the average right, since this loop only looks
+         * every 10 ms. An event redraws at once. */
+        uint64_t now = timer_get_uptime_ms();
+        if (now - last_frame >= FRAME_MS) {
+            last_frame = (now - last_frame < 4 * FRAME_MS) ? last_frame + FRAME_MS : now;
             wm.needs_redraw = true;
-            last_update = now;
         }
         if (wm.needs_redraw) {
             wm_update_display();
         }
 
-        /* Small delay to prevent busy looping */
-        timer_delay_ms(1);
+        sleep_ms(10);
     }
 
     klog_info("Window manager exiting");
