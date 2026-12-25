@@ -7,6 +7,7 @@
 #ifndef AEOS_STRING_H
 #define AEOS_STRING_H
 
+#include <stdarg.h>
 #include <aeos/types.h>
 
 /**
@@ -86,13 +87,20 @@ int memcmp(const void *s1, const void *s2, size_t n);
 void *memmove(void *dest, const void *src, size_t n);
 
 /**
- * Formatted output to buffer (simplified printf)
- * Supports: %s, %d, %u, %x
+ * The formatter behind kprintf, klog and snprintf. Calls put(c, arg) for every
+ * character and returns how many there were.
+ *
+ * %d %i %u %x %X %p %s %c %%, with the flags - and 0, a width, a precision for
+ * %s, and l or ll for 64-bit numbers.
  */
-int snprintf(char *buf, size_t size, const char *fmt, ...);
+typedef void (*format_put_fn)(char c, void *arg);
+int vformat(format_put_fn put, void *arg, const char *fmt, va_list args);
+
+/**
+ * Format into buf, which always ends up terminated. Returns the length of what
+ * fitted.
+ */
+int snprintf(char *buf, size_t size, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
 
 #endif /* AEOS_STRING_H */
-
-/* ============================================================================
- * End of string.h
- * ============================================================================ */
