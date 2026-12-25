@@ -289,16 +289,6 @@ static int editor_delete_line(editor_t *ed, int pos)
  * ============================================================================ */
 
 /**
- * Check if UART has data available (non-blocking check)
- */
-static bool uart_has_data(void)
-{
-    /* PL011 UART Flag Register - check RX FIFO not empty */
-    volatile uint32_t *fr = (volatile uint32_t *)0x09000018;
-    return (*fr & (1 << 4)) == 0;  /* RXFE = 0 means data available */
-}
-
-/**
  * Read a key with escape sequence handling
  */
 int editor_read_key(void)
@@ -310,7 +300,7 @@ int editor_read_key(void)
         /* Wait a bit for more characters */
         timer_delay_ms(20);
 
-        if (!uart_has_data()) {
+        if (!uart_data_available()) {
             return KEY_ESCAPE;
         }
 
@@ -318,7 +308,7 @@ int editor_read_key(void)
         seq[0] = uart_getc();
 
         if (seq[0] == '[') {
-            if (!uart_has_data()) {
+            if (!uart_data_available()) {
                 return KEY_ESCAPE;
             }
 
@@ -336,7 +326,7 @@ int editor_read_key(void)
 
             /* Extended sequences: ESC [ n ~ */
             if (seq[1] >= '0' && seq[1] <= '9') {
-                if (uart_has_data()) {
+                if (uart_data_available()) {
                     seq[2] = uart_getc();
                     if (seq[2] == '~') {
                         switch (seq[1]) {
