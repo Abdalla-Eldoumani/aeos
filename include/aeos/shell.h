@@ -12,8 +12,8 @@
 /* Longest command line, counting the terminator */
 #define SHELL_MAX_LINE 256
 
-/* Maximum number of arguments */
-#define SHELL_MAX_ARGS 16
+/* The most words that fit in a line, with a space after each */
+#define SHELL_MAX_ARGS (SHELL_MAX_LINE / 2)
 
 /**
  * Read commands from the serial port and run them, for ever.
