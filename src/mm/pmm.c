@@ -8,6 +8,7 @@
 #include <aeos/mm.h>
 #include <aeos/types.h>
 #include <aeos/kprintf.h>
+#include <aeos/spinlock.h>
 
 /**
  * Free list node for buddy allocator
@@ -28,6 +29,8 @@ static struct {
     size_t free_pages;                             /* Number of free pages */
     bool initialized;                              /* Initialization flag */
 } pmm;
+
+static spinlock_t pmm_lock = SPINLOCK_INIT;
 
 /* Forward declarations */
 static uint64_t get_buddy_addr(uint64_t addr, uint32_t order);
@@ -131,6 +134,8 @@ uint64_t pmm_alloc_pages(uint32_t order)
         return 0;
     }
 
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+
     /* Find smallest available block that fits */
     for (current_order = order; current_order <= PMM_MAX_ORDER; current_order++) {
         if (pmm.free_lists[current_order] != NULL) {
@@ -147,9 +152,11 @@ uint64_t pmm_alloc_pages(uint32_t order)
             /* Update statistics */
             pmm.free_pages -= (1 << order);
 
+            spin_unlock_irqrestore(&pmm_lock, flags);
             return addr;
         }
     }
+    spin_unlock_irqrestore(&pmm_lock, flags);
 
     /* No memory available */
     klog_warn("PMM: Out of memory (order %u)", order);
@@ -185,6 +192,8 @@ void pmm_free_pages(uint64_t addr, uint32_t order)
         return;
     }
 
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+
     /* Try to merge with buddy */
     while (order < PMM_MAX_ORDER) {
         buddy_addr = get_buddy_addr(addr, order);
@@ -217,6 +226,7 @@ void pmm_free_pages(uint64_t addr, uint32_t order)
      * allocated size to keep alloc and free symmetric.
      */
     pmm.free_pages += (1 << freed_order);
+    spin_unlock_irqrestore(&pmm_lock, flags);
 }
 
 /**
@@ -346,7 +356,7 @@ static uint64_t remove_from_free_list(uint32_t order)
 }
 
 /**
- * Check if address is in free list
+ * Unlink the block at addr if it is free. Returns whether it was.
  */
 static bool take_from_free_list(uint64_t addr, uint32_t order)
 {
