@@ -18,7 +18,7 @@ static void puts_centred(int32_t y, const char *text, uint32_t color)
 
 void bootscreen_show(void)
 {
-    fb_clear(THEME_BG_DEEP);
+    fb_fill_rect(0, 0, FB_WIDTH, FB_HEIGHT, THEME_BG_DEEP);
     fb_puts_large((FB_WIDTH - 4 * 8) / 2, 200, "AEOS", THEME_ACCENT, THEME_BG_DEEP);
     puts_centred(224, "Educational Operating System", THEME_TEXT_SECONDARY);
     puts_centred(FB_HEIGHT - 24, "Press T in the terminal for text mode", THEME_TEXT_MUTED);
