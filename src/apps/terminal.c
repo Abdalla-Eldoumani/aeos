@@ -151,7 +151,7 @@ terminal_t *terminal_create(void)
            sizeof(terminal_cell_t) * TERMINAL_SCROLLBACK_LINES * TERMINAL_COLS);
 
     /* Create window */
-    term->window = window_create("Terminal", 100, 50, win_width, win_height,
+    term->window = window_create("Terminal", 4, 50, win_width, win_height,
                                   WINDOW_FLAG_VISIBLE);
     if (!term->window) {
         kfree(term->scrollback);
