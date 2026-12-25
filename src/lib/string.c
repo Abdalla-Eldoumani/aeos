@@ -106,58 +106,6 @@ char *strncpy(char *dest, const char *src, size_t n)
 }
 
 /**
- * Concatenate strings
- */
-char *strcat(char *dest, const char *src)
-{
-    char *d = dest;
-
-    if (dest == NULL || src == NULL) {
-        return dest;
-    }
-
-    /* Find end of dest */
-    while (*d != '\0') {
-        d++;
-    }
-
-    /* Copy src to end of dest */
-    while ((*d++ = *src++) != '\0') {
-        /* Copy until null terminator */
-    }
-
-    return dest;
-}
-
-/**
- * Concatenate up to n characters
- */
-char *strncat(char *dest, const char *src, size_t n)
-{
-    char *d = dest;
-    size_t i;
-
-    if (dest == NULL || src == NULL) {
-        return dest;
-    }
-
-    /* Find end of dest */
-    while (*d != '\0') {
-        d++;
-    }
-
-    /* Copy up to n characters from src */
-    for (i = 0; i < n && src[i] != '\0'; i++) {
-        d[i] = src[i];
-    }
-
-    /* Null terminate */
-    d[i] = '\0';
-
-    return dest;
-}
-
-/**
  * Find first occurrence of character
  */
 char *strchr(const char *str, int c)
@@ -243,47 +191,6 @@ char *strstr(const char *haystack, const char *needle)
     }
 
     return NULL;
-}
-
-/**
- * Tokenize string (reentrant version)
- */
-char *strtok_r(char *str, const char *delim, char **saveptr)
-{
-    char *token;
-
-    if (str != NULL) {
-        *saveptr = str;
-    }
-
-    if (*saveptr == NULL) {
-        return NULL;
-    }
-
-    /* Skip leading delimiters */
-    while (**saveptr != '\0' && strchr(delim, **saveptr) != NULL) {
-        (*saveptr)++;
-    }
-
-    if (**saveptr == '\0') {
-        return NULL;
-    }
-
-    /* Start of token */
-    token = *saveptr;
-
-    /* Find end of token */
-    while (**saveptr != '\0' && strchr(delim, **saveptr) == NULL) {
-        (*saveptr)++;
-    }
-
-    /* Null-terminate token and advance saveptr */
-    if (**saveptr != '\0') {
-        **saveptr = '\0';
-        (*saveptr)++;
-    }
-
-    return token;
 }
 
 /**
