@@ -25,6 +25,8 @@ static struct {
     process_t *sleeping;
     process_t *dead;            /* exited, to be freed by the next thread */
     uint64_t context_switches;
+    uint64_t idle_ms;
+    uint64_t idle_since;
 } scheduler;
 
 /* The timer handler takes this lock too, so hold it with interrupts masked. */
@@ -102,6 +104,11 @@ static void switch_to_next(void)
         return;
     }
 
+    if (from == scheduler.idle) {
+        scheduler.idle_ms += timer_get_uptime_ms() - scheduler.idle_since;
+    } else if (to == scheduler.idle) {
+        scheduler.idle_since = timer_get_uptime_ms();
+    }
     scheduler.context_switches++;
     spin_unlock(&scheduler_lock);
     stack_guard_check(from, 0);
@@ -276,6 +283,7 @@ void scheduler_get_stats(scheduler_stats_t *stats)
         stats->ready++;
     }
     stats->context_switches = scheduler.context_switches;
+    stats->idle_ms = scheduler.idle_ms;
     spin_unlock_irqrestore(&scheduler_lock, flags);
 }
 
