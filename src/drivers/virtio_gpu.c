@@ -23,8 +23,12 @@ typedef struct {
     uint16_t free_head;      /* First free descriptor */
 } virtqueue_t;
 
-/* Global virtio-gpu device */
-static virtio_gpu_t gpu_dev;
+static struct {
+    volatile uint32_t *mmio;
+    uint32_t next_resource_id;
+    uint32_t display_resource_id;   /* 0 until the display is set up */
+    bool initialized;
+} gpu_dev;
 
 /* Control virtqueue (queue 0) */
 static virtqueue_t ctrl_vq;
@@ -137,20 +141,7 @@ static int virtqueue_init(virtqueue_t *vq, volatile uint32_t *mmio, uint32_t que
 
         /* Mark queue as ready */
         virtio_mmio_write32(mmio, VIRTIO_MMIO_QUEUE_READY, 1);
-
-        /* Verify queue is ready (use (void) to suppress unused warning in release builds) */
-        uint32_t ready = virtio_mmio_read32(mmio, VIRTIO_MMIO_QUEUE_READY);
-        (void)ready;
-        klog_debug("  Queue ready: %u", ready);
     }
-
-    /* Verify queue is ready */
-    uint32_t queue_ready = (version == 1) ? 1 : virtio_mmio_read32(mmio, VIRTIO_MMIO_QUEUE_READY);
-    (void)queue_ready;  /* Used only in debug output */
-    klog_debug("Virtqueue %u initialized (size=%u, ready=%u)", queue_idx, queue_size, queue_ready);
-
-    /* Debug: Show queue configuration */
-    klog_debug("  desc=0x%p avail=0x%p used=0x%p", vq->desc, vq->avail, vq->used);
 
     return 0;
 }
@@ -165,7 +156,7 @@ static int virtqueue_init(virtqueue_t *vq, volatile uint32_t *mmio, uint32_t que
  */
 static int virtio_gpu_submit_cmd(void *cmd, size_t cmd_len, void *resp, size_t resp_len)
 {
-    volatile uint32_t *mmio = gpu_dev.vdev.mmio_base;
+    volatile uint32_t *mmio = gpu_dev.mmio;
     uint16_t cmd_desc, resp_desc;
     uint16_t old_avail_idx;
 
@@ -242,75 +233,25 @@ static int virtio_gpu_submit_cmd(void *cmd, size_t cmd_len, void *resp, size_t r
 }
 
 /**
- * Initialize VirtIO device (generic)
- */
-int virtio_init_device(volatile void *base, virtio_device_t *dev)
-{
-    volatile uint32_t *mmio = (volatile uint32_t *)base;
-
-    /* Check magic number */
-    uint32_t magic = virtio_mmio_read32(mmio, VIRTIO_MMIO_MAGIC);
-    if (magic != 0x74726976) {  /* 'virt' in little-endian */
-        klog_error("Invalid VirtIO magic: 0x%x", magic);
-        return -1;
-    }
-
-    /* Check version (accept both legacy v1 and modern v2) */
-    uint32_t version = virtio_mmio_read32(mmio, VIRTIO_MMIO_VERSION);
-    if (version != 1 && version != 2) {
-        klog_error("Unsupported VirtIO version: %u (expected 1 or 2)", version);
-        return -1;
-    }
-
-    /* Read device ID */
-    dev->device_id = virtio_mmio_read32(mmio, VIRTIO_MMIO_DEVICE_ID);
-    dev->vendor_id = virtio_mmio_read32(mmio, VIRTIO_MMIO_VENDOR_ID);
-    dev->mmio_base = mmio;
-    dev->initialized = false;
-
-    klog_debug("VirtIO device found:");
-    klog_debug("  Type: %u", dev->device_id);
-    klog_debug("  Vendor: 0x%x", dev->vendor_id);
-    klog_debug("  Version: %u", version);
-
-    return 0;
-}
-
-/**
  * Initialize VirtIO GPU driver
  */
 int virtio_gpu_init(void)
 {
-    uint32_t i;
-    uint64_t addr;
+    volatile uint32_t *mmio = NULL;
 
-    klog_debug("Scanning for VirtIO GPU device...");
-
-    /* Scan all VirtIO MMIO device slots */
-    for (i = 0; i < VIRTIO_MMIO_COUNT; i++) {
-        addr = VIRTIO_MMIO_BASE + (i * VIRTIO_MMIO_SIZE);
-
-        /* Try to initialize device at this slot */
-        if (virtio_init_device((void *)addr, &gpu_dev.vdev) != 0) {
-            continue;  /* No device at this slot */
+    /* Empty slots answer with device id 0. */
+    for (uint32_t i = 0; i < VIRTIO_MMIO_COUNT && mmio == NULL; i++) {
+        volatile uint32_t *slot =
+            (volatile uint32_t *)(uint64_t)(VIRTIO_MMIO_BASE + i * VIRTIO_MMIO_SIZE);
+        if (virtio_mmio_read32(slot, VIRTIO_MMIO_MAGIC) == VIRTIO_MAGIC &&
+            virtio_mmio_read32(slot, VIRTIO_MMIO_DEVICE_ID) == VIRTIO_ID_GPU) {
+            mmio = slot;
         }
-
-        /* Check if this is a GPU device */
-        if (gpu_dev.vdev.device_id == VIRTIO_ID_GPU) {
-            klog_info("VirtIO GPU device found at slot %u (0x%x)", i, (uint32_t)addr);
-            goto found_gpu;
-        }
-
-        klog_debug("VirtIO device at slot %u: type=%u (not GPU)", i, gpu_dev.vdev.device_id);
     }
-
-    /* No GPU device found */
-    klog_debug("VirtIO GPU not found in any device slot");
-    return -1;
-
-found_gpu:
-
-    volatile uint32_t *mmio = gpu_dev.vdev.mmio_base;
+    if (mmio == NULL) {
+        return -1;
+    }
+    gpu_dev.mmio = mmio;
 
     /* Reset device */
     virtio_mmio_write32(mmio, VIRTIO_MMIO_STATUS, 0);
@@ -328,7 +269,6 @@ found_gpu:
     virtio_mmio_write32(mmio, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 1);  /* Select high 32 bits */
     uint32_t features_hi = virtio_mmio_read32(mmio, VIRTIO_MMIO_DEVICE_FEATURES);
 
-    gpu_dev.vdev.features = ((uint64_t)features_hi << 32) | features_lo;
     klog_debug("Device features: 0x%x%x", features_hi, features_lo);
 
     /* Check device version */
@@ -376,33 +316,20 @@ found_gpu:
     virtio_mmio_write32(mmio, VIRTIO_MMIO_STATUS, status | VIRTIO_STATUS_DRIVER_OK);
 
     gpu_dev.initialized = true;
-    gpu_dev.num_scanouts = 1;  /* Assume 1 display for now */
-    gpu_dev.resource_id = 1;   /* Start resource IDs at 1 */
-    gpu_dev.display_resource_id = 0;  /* Display not yet set up */
-
-    /* Verify device status */
-    status = virtio_mmio_read32(mmio, VIRTIO_MMIO_STATUS);
-    klog_debug("Final device status: 0x%x", status);
-
-    klog_info("VirtIO GPU initialized successfully!");
-
+    gpu_dev.next_resource_id = 1;   /* 0 means none */
     return 0;
 }
 
 /**
  * Create 2D resource
  */
-uint32_t virtio_gpu_create_resource(uint32_t width, uint32_t height, uint32_t format)
+static uint32_t virtio_gpu_create_resource(uint32_t width, uint32_t height, uint32_t format)
 {
     virtio_gpu_resource_create_2d_t cmd;
     virtio_gpu_ctrl_hdr_t resp;
     uint32_t resource_id;
 
-    if (!gpu_dev.initialized) {
-        return 0;
-    }
-
-    resource_id = gpu_dev.resource_id++;
+    resource_id = gpu_dev.next_resource_id++;
 
     /* Prepare command */
     memset(&cmd, 0, sizeof(cmd));
@@ -429,15 +356,11 @@ uint32_t virtio_gpu_create_resource(uint32_t width, uint32_t height, uint32_t fo
 /**
  * Set scanout
  */
-int virtio_gpu_set_scanout(uint32_t scanout_id, uint32_t resource_id,
+static int virtio_gpu_set_scanout(uint32_t scanout_id, uint32_t resource_id,
                             uint32_t width, uint32_t height)
 {
     virtio_gpu_set_scanout_t cmd;
     virtio_gpu_ctrl_hdr_t resp;
-
-    if (!gpu_dev.initialized) {
-        return -1;
-    }
 
     /* Prepare command */
     memset(&cmd, 0, sizeof(cmd));
@@ -463,24 +386,14 @@ int virtio_gpu_set_scanout(uint32_t scanout_id, uint32_t resource_id,
 /**
  * Transfer to host
  */
-int virtio_gpu_transfer_to_host(uint32_t resource_id, uint32_t x, uint32_t y,
+static int virtio_gpu_transfer_to_host(uint32_t resource_id, uint32_t x, uint32_t y,
                                   uint32_t width, uint32_t height)
 {
     virtio_gpu_transfer_to_host_2d_t cmd;
     virtio_gpu_ctrl_hdr_t resp;
 
-    if (!gpu_dev.initialized) {
-        return -1;
-    }
-
-    /* Order prior framebuffer pixel writes ahead of the device read. Since the
-     * MMU is enabled (SCTLR_EL1.C=1) the framebuffer is Normal-WB cacheable, but
-     * the virtio GPU is a DMA agent that reads physical RAM directly and is not
-     * behind the EL1 MMU. This transfer is exactly where QEMU copies the resource
-     * out of guest RAM, so a barrier here makes the CPU's writes globally visible
-     * to the Inner-Shareable domain the device participates in before it reads.
-     * RAM is mapped Inner Shareable, so dsb ish reaches the device's view; an
-     * explicit cache-line clean is held in reserve for a future tearing report. */
+    /* The device reads the framebuffer out of RAM, so what was drawn has to get
+     * there first. */
     __asm__ volatile("dsb ish" ::: "memory");
 
     /* Prepare command */
@@ -506,15 +419,11 @@ int virtio_gpu_transfer_to_host(uint32_t resource_id, uint32_t x, uint32_t y,
 /**
  * Flush resource
  */
-int virtio_gpu_flush(uint32_t resource_id, uint32_t x, uint32_t y,
+static int virtio_gpu_flush(uint32_t resource_id, uint32_t x, uint32_t y,
                       uint32_t width, uint32_t height)
 {
     virtio_gpu_resource_flush_t cmd;
     virtio_gpu_ctrl_hdr_t resp;
-
-    if (!gpu_dev.initialized) {
-        return -1;
-    }
 
     /* Prepare command */
     memset(&cmd, 0, sizeof(cmd));
@@ -546,10 +455,6 @@ static int virtio_gpu_attach_backing(uint32_t resource_id, void *addr, uint32_t 
     } __attribute__((packed)) cmd;
     virtio_gpu_ctrl_hdr_t resp;
 
-    if (!gpu_dev.initialized) {
-        return -1;
-    }
-
     /* Prepare command */
     memset(&cmd, 0, sizeof(cmd));
     cmd.hdr.hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
@@ -570,99 +475,31 @@ static int virtio_gpu_attach_backing(uint32_t resource_id, void *addr, uint32_t 
 }
 
 /**
- * Update display - complete display setup and update
+ * Send the framebuffer to the display. The first call sets the display up.
  */
 int virtio_gpu_update_display(void)
 {
-    fb_info_t *fb;
-    uint32_t resource_id;
-    uint32_t format;
-
-    if (!gpu_dev.initialized) {
+    if (!gpu_dev.initialized || fb_pixels() == NULL) {
         return -1;
     }
 
-    /* Get framebuffer info */
-    fb = fb_get_info();
-    if (!fb || !fb->initialized) {
-        klog_error("Framebuffer not initialized");
-        return -1;
-    }
-
-    /* Check if display is already set up */
-    if (gpu_dev.display_resource_id != 0) {
-        /* Display already configured - just transfer and flush */
-        resource_id = gpu_dev.display_resource_id;
-
-        /* Transfer framebuffer data to host */
-        if (virtio_gpu_transfer_to_host(resource_id, 0, 0, fb->width, fb->height) != 0) {
-            /* Transfer failed - don't log error on every frame */
+    uint32_t id = gpu_dev.display_resource_id;
+    if (id == 0) {
+        /* fb_putpixel stores 0xFFRRGGBB, which is B, G, R, X in memory. */
+        id = virtio_gpu_create_resource(FB_WIDTH, FB_HEIGHT, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
+        if (id == 0 ||
+            virtio_gpu_attach_backing(id, fb_pixels(), FB_WIDTH * FB_HEIGHT * 4) != 0 ||
+            virtio_gpu_set_scanout(0, id, FB_WIDTH, FB_HEIGHT) != 0) {
             return -1;
         }
-
-        /* Flush to update display */
-        if (virtio_gpu_flush(resource_id, 0, 0, fb->width, fb->height) != 0) {
-            return -1;
-        }
-
-        return 0;
+        gpu_dev.display_resource_id = id;
+        klog_info("virtio-gpu: %ux%u display", FB_WIDTH, FB_HEIGHT);
     }
 
-    /* First-time setup */
-    klog_info("Setting up VirtIO GPU display:");
-    klog_info("  Framebuffer: %ux%u @ %p", fb->width, fb->height, fb->base);
-
-    /* Determine pixel format (our framebuffer is 0x00RRGGBB, so B,G,R,X in memory) */
-    format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
-
-    /* Step 1: Create 2D resource */
-    klog_debug("Step 1: Creating 2D resource...");
-    resource_id = virtio_gpu_create_resource(fb->width, fb->height, format);
-    if (resource_id == 0) {
-        klog_error("Failed to create display resource");
+    if (virtio_gpu_transfer_to_host(id, 0, 0, FB_WIDTH, FB_HEIGHT) != 0) {
         return -1;
     }
-    klog_debug("  Resource created: ID=%u", resource_id);
-
-    /* Step 2: Attach our framebuffer as backing store */
-    klog_debug("Step 2: Attaching backing store...");
-    if (virtio_gpu_attach_backing(resource_id, fb->base, fb->pitch * fb->height) != 0) {
-        klog_error("Failed to attach framebuffer backing");
-        return -1;
-    }
-    klog_debug("  Backing attached");
-
-    /* Step 3: Set scanout to connect resource to display 0 */
-    klog_debug("Step 3: Setting scanout...");
-    if (virtio_gpu_set_scanout(0, resource_id, fb->width, fb->height) != 0) {
-        klog_error("Failed to set scanout");
-        return -1;
-    }
-    klog_debug("  Scanout configured");
-
-    /* Step 4: Transfer framebuffer data to host */
-    klog_debug("Step 4: Transferring to host...");
-    if (virtio_gpu_transfer_to_host(resource_id, 0, 0, fb->width, fb->height) != 0) {
-        klog_error("Failed to transfer to host");
-        return -1;
-    }
-    klog_debug("  Transfer complete");
-
-    /* Step 5: Flush to update display */
-    klog_debug("Step 5: Flushing display...");
-    if (virtio_gpu_flush(resource_id, 0, 0, fb->width, fb->height) != 0) {
-        klog_error("Failed to flush display");
-        return -1;
-    }
-    klog_debug("  Flush complete");
-
-    /* Save resource ID for future updates */
-    gpu_dev.display_resource_id = resource_id;
-
-    klog_info("VirtIO GPU display setup complete!");
-    klog_info("Graphics should now appear in QEMU window");
-
-    return 0;
+    return virtio_gpu_flush(id, 0, 0, FB_WIDTH, FB_HEIGHT);
 }
 
 /* ============================================================================
