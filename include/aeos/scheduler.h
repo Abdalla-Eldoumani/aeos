@@ -1,7 +1,7 @@
 /* ============================================================================
  * AEOS - Abdalla's Educational Operating System
  * File: include/aeos/scheduler.h
- * Description: Process scheduler interface
+ * Description: Preemptive round-robin scheduler for core 0
  * ============================================================================ */
 
 #ifndef AEOS_SCHEDULER_H
@@ -10,77 +10,48 @@
 #include <aeos/process.h>
 
 /**
- * Initialize the scheduler
- * Sets up the idle process and ready queue
+ * Turn the code that is running into the first thread, "main", and start the
+ * idle thread. Until this has run there is no process_current().
  */
 void scheduler_init(void);
 
 /**
- * Add a process to the scheduler's ready queue
- *
- * @param proc Process to add
+ * Queue a thread to run.
  */
 void scheduler_add_process(process_t *proc);
 
 /**
- * Remove a process from the scheduler
- *
- * @param proc Process to remove
+ * Take a thread that is not running off whichever list it is on.
  */
 void scheduler_remove_process(process_t *proc);
 
 /**
- * Select the next process to run
- * Uses round-robin algorithm
- *
- * @return Next process to execute
- */
-process_t *schedule(void);
-
-/**
- * Yield CPU to the next process
- * Cooperative context switch - current process voluntarily gives up CPU
- * This is the main entry point for cooperative multitasking
+ * Let the next thread run and come back when it is this one's turn again.
  */
 void yield(void);
 
 /**
- * Timer tick handler for preemptive scheduling
- * Called from timer IRQ handler to decrement time slices
- * and trigger context switches when a process exhausts its quantum
+ * Give up the CPU for ms milliseconds, rounded up to whole 10 ms ticks. The
+ * first tick can come at once, so sleep_ms(10) waits up to 10 ms.
+ */
+void sleep_ms(uint32_t ms);
+
+/**
+ * Called by the timer interrupt 100 times a second. It wakes sleepers and takes
+ * the CPU from a thread whose time slice is over.
  */
 void scheduler_tick(void);
 
 /**
- * Start the scheduler
- * Begins executing the first process in the ready queue
- * This function does not return
+ * End the calling thread. process_exit is the one to call.
  */
-void scheduler_start(void) __attribute__((noreturn));
+void scheduler_exit(void) __attribute__((noreturn));
 
-/**
- * Get scheduler statistics
- */
 typedef struct {
-    uint64_t total_processes;       /* Total processes created */
-    uint64_t running_processes;     /* Currently active processes */
-    uint64_t context_switches;      /* Total context switches */
+    uint64_t ready;                 /* threads waiting for the CPU */
+    uint64_t context_switches;
 } scheduler_stats_t;
 
 void scheduler_get_stats(scheduler_stats_t *stats);
-
-#ifdef TEST_BUILD
-/*
- * Read-only access to the file-static scheduler.current (the actual target that
- * scheduler_tick increments). test_ps_accounting reads it, ticks N times, and
- * asserts its total_time advanced by N - the ticks-are-real proof. There is no
- * way to make an arbitrary test PCB scheduler.current (process_set_current sets
- * a DIFFERENT variable, schedule() returns idle on an empty ready_head, and
- * scheduler_start() is noreturn), so the assertion must target scheduler.current
- * itself. Mirrors the editor_test_ and syscall_test_ TEST seams; compiled out of
- * production (no prod symbol, no -Werror unused warning).
- */
-process_t *scheduler_test_current(void);
-#endif /* TEST_BUILD */
 
 #endif /* AEOS_SCHEDULER_H */
