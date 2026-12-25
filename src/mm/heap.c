@@ -7,6 +7,7 @@
 #include <aeos/heap.h>
 #include <aeos/types.h>
 #include <aeos/kprintf.h>
+#include <aeos/spinlock.h>
 
 /**
  * Block header for heap allocations
@@ -51,6 +52,9 @@ static struct {
     size_t num_frees;           /* Total frees */
     bool initialized;           /* Initialization flag */
 } heap;
+
+/* Threads share the heap, and an exiting one is freed from the timer handler. */
+static spinlock_t heap_lock = SPINLOCK_INIT;
 
 /* Forward declarations */
 static heap_block_t *find_free_block(size_t size);
@@ -102,7 +106,8 @@ void *kmalloc(size_t size)
         return NULL;
     }
 
-    if (size == 0) {
+    /* The second check also keeps the rounding below from wrapping around. */
+    if (size == 0 || size > heap.heap_size) {
         return NULL;
     }
 
@@ -114,9 +119,12 @@ void *kmalloc(size_t size)
         size = MIN_BLOCK_SIZE;
     }
 
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
+
     /* Find free block using first-fit */
     block = find_free_block(size);
     if (block == NULL) {
+        spin_unlock_irqrestore(&heap_lock, flags);
         klog_warn("kmalloc: Out of heap memory (requested %u bytes)", (uint32_t)size);
         return NULL;
     }
@@ -129,6 +137,7 @@ void *kmalloc(size_t size)
     /* Mark block as used */
     block->is_free = false;
     heap.num_allocs++;
+    spin_unlock_irqrestore(&heap_lock, flags);
 
     /* Return pointer after header */
     ptr = (void *)((uint64_t)block + BLOCK_HEADER_SIZE);
@@ -196,13 +205,16 @@ void kfree(void *ptr)
      * caller error: refuse it and return. heap_check_magic stays a hard halt
      * for internal traversal (find_free_block, merge_free_blocks), where a bad
      * magic means the free list itself is corrupt. */
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
     if (block->magic != HEAP_MAGIC) {
+        spin_unlock_irqrestore(&heap_lock, flags);
         klog_error("kfree: Bad block magic at %p", ptr);
         return;
     }
 
     /* Check if already free (double-free detection) */
     if (block->is_free) {
+        spin_unlock_irqrestore(&heap_lock, flags);
         klog_error("kfree: Double free detected at %p", ptr);
         return;
     }
@@ -213,6 +225,7 @@ void kfree(void *ptr)
 
     /* Merge adjacent free blocks */
     merge_free_blocks(block);
+    spin_unlock_irqrestore(&heap_lock, flags);
 }
 
 /**
@@ -237,7 +250,12 @@ void *krealloc(void *ptr, size_t new_size)
         return NULL;
     }
 
+    if (new_size > heap.heap_size) {
+        return NULL;
+    }
+
     /* Get current block */
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
     block = (heap_block_t *)((uint64_t)ptr - BLOCK_HEADER_SIZE);
     heap_check_magic(block, "krealloc");
 
@@ -256,8 +274,10 @@ void *krealloc(void *ptr, size_t new_size)
             /* Tail came back free; coalesce it with anything free past it */
             merge_free_blocks(block->next);
         }
+        spin_unlock_irqrestore(&heap_lock, flags);
         return ptr;
     }
+    spin_unlock_irqrestore(&heap_lock, flags);
 
     /* Allocate new block */
     new_ptr = kmalloc(new_size);
@@ -298,6 +318,7 @@ void heap_get_stats(heap_stats_t *stats)
     }
 
     /* Walk block list */
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
     block = heap.first_block;
     while (block != NULL) {
         num_blocks++;
@@ -315,6 +336,7 @@ void heap_get_stats(heap_stats_t *stats)
     stats->num_blocks = num_blocks;
     stats->num_allocs = heap.num_allocs;
     stats->num_frees = heap.num_frees;
+    spin_unlock_irqrestore(&heap_lock, flags);
 }
 
 /**
