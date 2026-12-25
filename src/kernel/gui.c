@@ -1,16 +1,14 @@
 /* ============================================================================
  * AEOS - Abdalla's Educational Operating System
  * File: src/kernel/gui.c
- * Description: GUI system integration
+ * Description: Starting the desktop, and the list of its apps
  * ============================================================================ */
 
 #include <aeos/gui.h>
-#include <aeos/event.h>
 #include <aeos/wm.h>
 #include <aeos/desktop.h>
 #include <aeos/virtio_input.h>
 #include <aeos/virtio_gpu.h>
-#include <aeos/framebuffer.h>
 #include <aeos/apps/terminal.h>
 #include <aeos/apps/filemanager.h>
 #include <aeos/apps/settings.h>
@@ -23,214 +21,56 @@
 #include <aeos/kprintf.h>
 #include <aeos/theme.h>
 
-/* GUI state */
-static bool gui_running = false;
+static bool running;
 
-/* Desktop icon launchers */
-static void launch_terminal_icon(void)
+/* An app is NULL when there was no memory for its window. */
+static void opened(const void *app)
 {
-    gui_launch_terminal();
+    if (app == NULL) {
+        notify_error("Not enough memory");
+    }
 }
 
-static void launch_filemanager_icon(void)
-{
-    gui_launch_filemanager();
-}
+static void open_terminal(void)    { opened(terminal_create()); }
+static void open_filemanager(void) { opened(filemanager_create()); }
+static void open_settings(void)    { opened(settings_create()); }
+static void open_about(void)       { opened(about_create()); }
+static void open_calculator(void)  { opened(calculator_create()); }
+static void open_sysmon(void)      { opened(sysmon_create()); }
+static void open_notes(void)       { opened(notes_create()); }
+static void open_tetris(void)      { opened(tetris_create()); }
 
-static void launch_settings_icon(void)
-{
-    gui_launch_settings();
-}
-
-static void launch_about_icon(void)
-{
-    gui_launch_about();
-}
-
-static void launch_calculator_icon(void)
-{
-    gui_launch_calculator();
-}
-
-static void launch_sysmon_icon(void)
-{
-    gui_launch_sysmon();
-}
-
-static void launch_notes_icon(void)
-{
-    gui_launch_notes();
-}
-
-static void launch_tetris_icon(void)
-{
-    gui_launch_tetris();
-}
-
-/**
- * Initialize GUI subsystem
- */
 int gui_init(void)
 {
-    klog_info("Initializing GUI subsystem...");
-
-    /* Initialize event system */
-    event_init();
-
-    /* Initialize VirtIO input devices */
-    if (virtio_input_init() == 0) {
-        klog_info("VirtIO input devices initialized");
-    } else {
-        klog_warn("VirtIO input devices not available, using UART fallback");
+    if (virtio_gpu_update_display() != 0) {
+        return -1;
     }
 
-    /* Initialize window manager */
-    wm_init();
+    if (virtio_input_init() != 0) {
+        klog_warn("No mouse or keyboard. What you type here goes to the desktop");
+    }
 
-    /* Toast notifications run inside the wm main loop. Init before any
-     * subsystem that might want to surface a notify_info on startup. */
-    notify_init();
-
-    /* Initialize desktop */
-    desktop_init();
-
-    /* Set desktop as the background paint callback */
-    wm_set_desktop_paint(desktop_paint);
-
-    /* Add desktop icons */
-    desktop_add_icon("Terminal", THEME_SUCCESS, launch_terminal_icon);
-    desktop_add_icon("Files", THEME_WARNING, launch_filemanager_icon);
-    desktop_add_icon("Settings", THEME_ACCENT_DIM, launch_settings_icon);
-    desktop_add_icon("About", THEME_ACCENT, launch_about_icon);
-    desktop_add_icon("Calc", THEME_ACCENT, launch_calculator_icon);
-    desktop_add_icon("SysMon", THEME_SUCCESS, launch_sysmon_icon);
-    desktop_add_icon("Notes", THEME_WARNING, launch_notes_icon);
-    desktop_add_icon("Tetris", THEME_DANGER, launch_tetris_icon);
-
-    klog_info("GUI subsystem initialized");
-
+    desktop_add_icon("Terminal", ICON_TERMINAL, THEME_SUCCESS,    open_terminal);
+    desktop_add_icon("Files",    ICON_FOLDER,   THEME_WARNING,    open_filemanager);
+    desktop_add_icon("Settings", ICON_GEAR,     THEME_TEXT_SECONDARY, open_settings);
+    desktop_add_icon("About",    ICON_INFO,     THEME_ACCENT,     open_about);
+    desktop_add_icon("Calc",     ICON_KEYS,     THEME_ACCENT,     open_calculator);
+    desktop_add_icon("SysMon",   ICON_GRAPH,    THEME_SUCCESS,    open_sysmon);
+    desktop_add_icon("Notes",    ICON_PAGE,     THEME_WARNING,    open_notes);
+    desktop_add_icon("Tetris",   ICON_BLOCKS,   THEME_DANGER,     open_tetris);
     return 0;
 }
 
-/**
- * Run the GUI
- */
 void gui_run(void)
 {
-    klog_info("Starting GUI...");
-
-    gui_running = true;
-
-    /* Run window manager main loop */
+    running = true;
+    klog_info("The desktop is up");
     wm_run();
-
-    gui_running = false;
-
-    klog_info("GUI exited");
 }
 
-/**
- * Request GUI to exit
- */
-void gui_exit(void)
-{
-    wm_request_exit();
-}
-
-/**
- * Check if GUI is running
- */
 bool gui_is_running(void)
 {
-    return gui_running;
-}
-
-/**
- * Launch Terminal app
- */
-void gui_launch_terminal(void)
-{
-    terminal_t *term = terminal_create();
-    if (!term) {
-        klog_error("Failed to launch Terminal");
-    }
-}
-
-/**
- * Launch File Manager app
- */
-void gui_launch_filemanager(void)
-{
-    filemanager_t *fm = filemanager_create();
-    if (!fm) {
-        klog_error("Failed to launch File Manager");
-    }
-}
-
-/**
- * Launch Settings app
- */
-void gui_launch_settings(void)
-{
-    settings_t *settings = settings_create();
-    if (!settings) {
-        klog_error("Failed to launch Settings");
-    }
-}
-
-/**
- * Launch About dialog
- */
-void gui_launch_about(void)
-{
-    about_t *about = about_create();
-    if (!about) {
-        klog_error("Failed to launch About");
-    }
-}
-
-/**
- * Launch Calculator app
- */
-void gui_launch_calculator(void)
-{
-    calculator_t *c = calculator_create();
-    if (!c) {
-        klog_error("Failed to launch Calculator");
-    }
-}
-
-/**
- * Launch System Monitor app
- */
-void gui_launch_sysmon(void)
-{
-    sysmon_t *sm = sysmon_create();
-    if (!sm) {
-        klog_error("Failed to launch System Monitor");
-    }
-}
-
-/**
- * Launch Notes app
- */
-void gui_launch_notes(void)
-{
-    notes_t *n = notes_create();
-    if (!n) {
-        klog_error("Failed to launch Notes");
-    }
-}
-
-/**
- * Launch Tetris app
- */
-void gui_launch_tetris(void)
-{
-    tetris_t *t = tetris_create();
-    if (!t) {
-        klog_error("Failed to launch Tetris");
-    }
+    return running;
 }
 
 /* ============================================================================
