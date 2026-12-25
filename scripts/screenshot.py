@@ -43,7 +43,8 @@ def parse_xy(s):
 
 def main():
     ap = argparse.ArgumentParser(description="Capture the AEOS GUI headlessly.")
-    ap.add_argument("--kernel", default="kernel.elf", help="kernel ELF (default ./kernel.elf)")
+    ap.add_argument("--kernel", default="build/release/kernel.elf",
+                    help="kernel ELF (default build/release/kernel.elf)")
     ap.add_argument("--out", default=".", help="output directory for the PNGs")
     ap.add_argument("--name", default="shot", help="output filename prefix")
     ap.add_argument("--shots", type=int, default=1, help="number of captures")
