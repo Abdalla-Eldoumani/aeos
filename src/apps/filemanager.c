@@ -38,6 +38,7 @@ typedef struct {
     char text[2048];
     int text_length;
     int text_scroll;
+    bool more_text;             /* under what the window shows */
 } filemanager_t;
 
 /* ============================================================================
@@ -71,6 +72,16 @@ static void go_up(filemanager_t *fm)
     list_directory(fm);
 }
 
+static bool is_text(const char *text, ssize_t length)
+{
+    for (ssize_t i = 0; i < length; i++) {
+        if (text[i] == '\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void view_file(filemanager_t *fm, const char *path, const char *name)
 {
     int fd = vfs_open(path, O_RDONLY, 0);
@@ -80,6 +91,10 @@ static void view_file(filemanager_t *fm, const char *path, const char *name)
     if (length < 0) {
         notify_error("Cannot open file");
         return;
+    }
+    if (!is_text(fm->text, length)) {
+        length = snprintf(fm->text, sizeof(fm->text), "This isn't text.\n\n"
+                          "If it's a program, type this in the Terminal:\nexec %s", path);
     }
     fm->text_length = (int)length;
     fm->text_scroll = 0;
@@ -114,22 +129,39 @@ static void open_selected(filemanager_t *fm)
  * Drawing
  * ============================================================================ */
 
-static void draw_bar(window_t *win, const char *text, const char *hint)
+/* Text that ends before right, with two dots where some of it is missing. */
+static void puts_before(window_t *win, int32_t right, int32_t x, int32_t y,
+                        const char *text, uint32_t fg, uint32_t bg)
 {
-    window_fill_rect(win, 0, 0, win->client_width, BAR_HEIGHT, THEME_SURFACE_2);
-    window_fill_rect(win, 0, BAR_HEIGHT, win->client_width, 1, THEME_BORDER_SUBTLE);
-    window_puts(win, PAD, 8, text, THEME_TEXT_PRIMARY, THEME_SURFACE_2);
-    window_puts(win, win->client_width - PAD - (int32_t)strlen(hint) * 8, 8, hint,
-                THEME_TEXT_SECONDARY, THEME_SURFACE_2);
+    char cut[MAX_PATH_LEN];
+    size_t fits = (size_t)(right - x) / 8;
+
+    strncpy(cut, text, sizeof(cut) - 1);
+    cut[sizeof(cut) - 1] = '\0';
+    if (strlen(text) > fits) {
+        strcpy(cut + fits - 2, "..");
+    }
+    window_puts(win, x, y, cut, fg, bg);
 }
 
-/* Lines longer than the window go on in the next one. */
-static void draw_text(window_t *win, const filemanager_t *fm)
+static void draw_bar(window_t *win, const char *text, const char *hint)
+{
+    int32_t hint_x = win->client_width - PAD - (int32_t)strlen(hint) * 8;
+
+    window_fill_rect(win, 0, 0, win->client_width, BAR_HEIGHT, THEME_SURFACE_2);
+    window_fill_rect(win, 0, BAR_HEIGHT, win->client_width, 1, THEME_BORDER_SUBTLE);
+    puts_before(win, hint_x - 8, PAD, 8, text, THEME_TEXT_PRIMARY, THEME_SURFACE_2);
+    window_puts(win, hint_x, 8, hint, THEME_TEXT_SECONDARY, THEME_SURFACE_2);
+}
+
+/* Lines longer than the window go on in the next one. Returns the line after the
+ * last. */
+static int draw_text(window_t *win, const filemanager_t *fm)
 {
     int line = -fm->text_scroll;
     int col = 0;
 
-    for (int i = 0; i < fm->text_length && line < VIEW_LINES; i++) {
+    for (int i = 0; i < fm->text_length; i++) {
         char c[2] = { fm->text[i], '\0' };
         if (c[0] == '\n' || col == VIEW_COLS) {
             line++;
@@ -138,46 +170,48 @@ static void draw_text(window_t *win, const filemanager_t *fm)
         if (c[0] == '\n') {
             continue;
         }
-        if (line >= 0) {
+        if (line >= 0 && line < VIEW_LINES) {
             window_puts(win, PAD + col * 8, LIST_Y + 2 + line * LINE_HEIGHT, c,
                         THEME_TEXT_PRIMARY, THEME_SURFACE_1);
         }
         col++;
     }
+    return line + 1;
 }
 
 static void draw_entry(window_t *win, int32_t y, const vfs_dirent_t *entry, bool selected)
 {
     uint32_t bg = selected ? THEME_SURFACE_3 : THEME_SURFACE_1;
+    int32_t right = win->client_width - PAD - 4;
     char size[16];
 
     window_fill_rect(win, PAD - 2, y, win->client_width - 2 * PAD + 4, ROW_HEIGHT - 2, bg);
     if (entry->type == VFS_FILE_DIRECTORY) {
         window_fill_rect(win, PAD, y + 4, 14, 10, THEME_ACCENT);
         window_fill_rect(win, PAD, y + 2, 6, 3, THEME_ACCENT);
-        window_puts(win, PAD + 20, y + 5, entry->name, THEME_ACCENT, bg);
+        puts_before(win, right, PAD + 20, y + 5, entry->name, THEME_ACCENT, bg);
         return;
     }
 
     window_fill_rect(win, PAD + 2, y + 2, 7, 14, THEME_TEXT_PRIMARY);
     window_fill_rect(win, PAD + 9, y + 5, 3, 11, THEME_TEXT_PRIMARY);
-    window_puts(win, PAD + 20, y + 5, entry->name, THEME_TEXT_PRIMARY, bg);
     if (entry->size < 1024) {
         snprintf(size, sizeof(size), "%llu B", entry->size);
     } else {
         snprintf(size, sizeof(size), "%llu KB", (entry->size + 512) / 1024);
     }
-    window_puts(win, win->client_width - PAD - 4 - (int32_t)strlen(size) * 8, y + 5, size,
-                THEME_TEXT_SECONDARY, bg);
+    right -= (int32_t)strlen(size) * 8;
+    window_puts(win, right, y + 5, size, THEME_TEXT_SECONDARY, bg);
+    puts_before(win, right - 8, PAD + 20, y + 5, entry->name, THEME_TEXT_PRIMARY, bg);
 }
 
 static void filemanager_paint(window_t *win)
 {
-    const filemanager_t *fm = win->user_data;
+    filemanager_t *fm = win->user_data;
 
     window_clear(win, THEME_SURFACE_1);
     if (fm->viewing) {
-        draw_text(win, fm);
+        fm->more_text = draw_text(win, fm) > VIEW_LINES;
         draw_bar(win, fm->file_name, fm->text_length < (int)sizeof(fm->text) ?
                  "Backspace goes back" : "Only the first 2 KB");
         return;
@@ -202,7 +236,7 @@ static void filemanager_key(window_t *win, key_event_t *key)
             fm->viewing = false;
         } else if (key->keycode == KEY_UP && fm->text_scroll > 0) {
             fm->text_scroll--;
-        } else if (key->keycode == KEY_DOWN) {
+        } else if (key->keycode == KEY_DOWN && fm->more_text) {
             fm->text_scroll++;
         }
         return;
