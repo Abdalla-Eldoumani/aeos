@@ -112,14 +112,6 @@ int editor_init(editor_t *ed, const char *filename);
 void editor_cleanup(editor_t *ed);
 
 /**
- * Read a key from input
- * Handles escape sequences for special keys
- *
- * @return Key code (ASCII or KEY_* constant)
- */
-int editor_read_key(void);
-
-/**
  * Process a key in current mode
  *
  * @param ed Editor state
