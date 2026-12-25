@@ -65,6 +65,24 @@ char uart_getc(void);
  */
 bool uart_data_available(void);
 
+/* The keys that aren't one character */
+enum {
+    UART_KEY_UP = 256,
+    UART_KEY_DOWN,
+    UART_KEY_RIGHT,
+    UART_KEY_LEFT,
+    UART_KEY_HOME,
+    UART_KEY_END,
+    UART_KEY_PAGE_UP,
+    UART_KEY_PAGE_DOWN,
+    UART_KEY_DELETE
+};
+
+/**
+ * Receive a key: a character, or one of the above. Waits like uart_getc.
+ */
+int uart_read_key(void);
+
 #define CTRL_C  0x03
 
 /**
