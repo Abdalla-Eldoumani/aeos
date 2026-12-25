@@ -101,6 +101,11 @@ typedef struct process {
 
 } process_t;
 
+/* context.asm saves and restores at these offsets. */
+_Static_assert(__builtin_offsetof(process_t, x19) == 0x30, "update context.asm");
+_Static_assert(__builtin_offsetof(process_t, x29) == 0x80, "update context.asm");
+_Static_assert(__builtin_offsetof(process_t, sp) == 0x90, "update context.asm");
+
 /**
  * Process entry point function type
  */
