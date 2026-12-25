@@ -37,16 +37,6 @@ char *strcpy(char *dest, const char *src);
 char *strncpy(char *dest, const char *src, size_t n);
 
 /**
- * Concatenate strings (UNSAFE - no bounds checking)
- */
-char *strcat(char *dest, const char *src);
-
-/**
- * Concatenate up to n characters
- */
-char *strncat(char *dest, const char *src, size_t n);
-
-/**
  * Find first occurrence of character in string
  */
 char *strchr(const char *str, int c);
@@ -60,11 +50,6 @@ char *strrchr(const char *str, int c);
  * Find first occurrence of substring in string
  */
 char *strstr(const char *haystack, const char *needle);
-
-/**
- * Tokenize string (reentrant version)
- */
-char *strtok_r(char *str, const char *delim, char **saveptr);
 
 /**
  * Copy memory
