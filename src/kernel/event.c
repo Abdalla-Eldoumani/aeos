@@ -133,6 +133,20 @@ void event_queue_clear(void)
     queue_count = 0;
 }
 
+bool event_take_ctrl_c(void)
+{
+    for (uint32_t i = 0; i < queue_count; i++) {
+        const event_t *e = &event_queue[(queue_head + i) % EVENT_QUEUE_SIZE];
+        if (e->type == EVENT_KEY_DOWN && e->data.key.keycode == KEY_C &&
+            (e->data.key.modifiers & MOD_CTRL)) {
+            queue_head = (queue_head + i + 1) % EVENT_QUEUE_SIZE;
+            queue_count -= i + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
 /**
  * Convert keycode to ASCII
  */
