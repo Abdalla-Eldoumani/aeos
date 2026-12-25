@@ -9,109 +9,63 @@
 
 #include <aeos/types.h>
 
-/* Maximum command line length */
+/* Longest command line, counting the terminator */
 #define SHELL_MAX_LINE 256
 
 /* Maximum number of arguments */
 #define SHELL_MAX_ARGS 16
 
 /**
- * Initialize shell subsystem
+ * Read commands from the serial port and run them, for ever.
  */
-void shell_init(void);
+void shell_run(void) __attribute__((noreturn));
 
 /**
- * Run interactive shell (main loop)
- * This function does not return
+ * Read a line into buf, with backspace, and the history on up and down. Returns
+ * its length.
  */
-void shell_run(void);
+int shell_readline(char *buf, int maxlen);
 
 /**
- * Read a line of input with editing support
- * @param buf Buffer to store input
- * @param len Buffer length
- * @return Number of characters read
+ * Split line at the spaces, in place.
  */
-int shell_readline(char *buf, int len);
+void shell_parse(char *line, int *argc, char **argv);
 
 /**
- * Parse command line into argc/argv
- * @param line Input line
- * @param argc Output: argument count
- * @param argv Output: argument array
- * @return 0 on success, -1 on error
- */
-int shell_parse(char *line, int *argc, char **argv);
-
-/**
- * Execute a command
- * @param argc Argument count
- * @param argv Argument array
- * @return 0 on success, -1 on error
+ * Run one command. What it returns is 0 when it worked.
  */
 int shell_execute(int argc, char **argv);
 
 /**
- * Run a single command line, splitting it on `|` into pipe stages.
- *
- * Each non-final stage's stdout (kprintf) is captured into a small ring
- * buffer that the next stage reads from via shell_pipe_readline. The final
- * stage writes through the kprintf hook that was active on entry, so this
- * is safe to call from both the text-mode shell loop and the GUI terminal
- * (which redirects kprintf to its own cell buffer).
- *
- * The line is mutated in place during tokenization.
+ * Run a line, which can be several commands with | between them. The line is
+ * cut up in place. The last command prints wherever kprintf printed before.
  */
 void shell_run_line(char *line);
 
 /**
- * Read one line from the active input pipe (set by shell_run_line for
- * non-first pipe stages). Built-ins that want to support being on the
- * read side of a pipe call this when their argv lacks a filename.
- *
- * Returns line length, 0 for an empty line, -1 if no more input.
+ * For commands that can read from a pipe. Reads a line into buf and returns its
+ * length, or -1 at the end.
  */
 int shell_pipe_readline(char *buf, int max);
-
-/**
- * Whether a pipe input source is currently active. Built-ins use this to
- * decide whether to drop into pipe-read mode or print a usage message.
- */
 bool shell_has_pipe_input(void);
 
 /**
- * Persist the command history ring to the host file aeos_hist.img via the raw
- * semihosting primitives (a magic-versioned blob, not the VFS serializer).
- * Triggered from cmd_save after the FS save so one deliberate `save` persists
- * both. Gated on semihost_available; a write failure is logged and returns -1
- * rather than hanging, so it never turns a successful FS save into a failure.
- *
- * @return 0 on success, -1 if semihosting is unavailable or the write failed
+ * The directory that paths without a leading / start from.
  */
-int history_save(void);
+const char *shell_cwd(void);
 
 /**
- * Load the command history ring from aeos_hist.img at boot (called from
- * shell_init in place of the unconditional clear). Validates the magic,
- * version, and bounds before reading any records and falls back to an empty
- * buffer on a missing, foreign, or malformed image. Never loops unbounded and
- * never faults the boot path.
+ * The last 32 command lines. history_get(0) is the newest one, and it returns
+ * NULL when there aren't that many.
  */
-void history_load(void);
+void history_add(const char *line);
+const char *history_get(int back);
 
-#ifdef TEST_BUILD
-/*
- * History buffer test seam (mirrors the editor_test_/syscall_test_/
- * scheduler_test_ seams). The history ring and its counters are file-static in
- * shell.c, so test_history_persist_roundtrip uses these thin wrappers to seed
- * and inspect the buffer without it being private. Compiled out of production
- * (no prod symbol, no -Werror unused warning).
+/**
+ * Keep them in a file on the host, and get them back at boot.
  */
-void shell_test_history_reset(void);             /* clear the ring to empty */
-void shell_test_history_seed(const char *line);  /* history_add a known line */
-int  shell_test_history_count(void);             /* live entry count */
-const char *shell_test_history_get(int rel_idx); /* history_get (0 = newest) */
-#endif /* TEST_BUILD */
+int history_save(void);
+void history_load(void);
 
 #endif /* AEOS_SHELL_H */
 
