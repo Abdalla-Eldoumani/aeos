@@ -9,20 +9,16 @@
 
 #include <aeos/types.h>
 
-/* Event queue size (must be large enough to avoid dropping button events
-   during rapid mouse movement — each mouse move generates 1-2 events) */
+/* A mouse that moves fast fills this quickly, and a click must still fit. */
 #define EVENT_QUEUE_SIZE 256
 
 /* Event types */
 typedef enum {
-    EVENT_NONE = 0,
     EVENT_KEY_DOWN,
     EVENT_KEY_UP,
     EVENT_MOUSE_MOVE,
     EVENT_MOUSE_BUTTON_DOWN,
-    EVENT_MOUSE_BUTTON_UP,
-    EVENT_MOUSE_SCROLL,
-    EVENT_TIMER
+    EVENT_MOUSE_BUTTON_UP
 } event_type_t;
 
 /* Key codes (subset of USB HID key codes) */
@@ -140,10 +136,9 @@ typedef struct {
 
 /* Mouse event data */
 typedef struct {
-    int32_t x;              /* X position or delta */
-    int32_t y;              /* Y position or delta */
-    uint8_t buttons;        /* Button state (bitmask) */
-    int8_t scroll;          /* Scroll delta */
+    int32_t x;
+    int32_t y;
+    uint8_t buttons;        /* Which ones are down (bitmask) */
 } mouse_event_t;
 
 /* Event structure */
@@ -157,40 +152,9 @@ typedef struct {
 } event_t;
 
 /**
- * Initialize the event system
- */
-void event_init(void);
-
-/**
- * Push an event to the queue
- * @param event Event to push
- * @return true if successful, false if queue full
- */
-bool event_push(const event_t *event);
-
-/**
- * Pop an event from the queue
- * @param event Pointer to store event
- * @return true if event available, false if queue empty
+ * Take the oldest event. Returns false when there is none.
  */
 bool event_pop(event_t *event);
-
-/**
- * Peek at the next event without removing it
- * @param event Pointer to store event
- * @return true if event available, false if queue empty
- */
-bool event_peek(event_t *event);
-
-/**
- * Check if event queue is empty
- */
-bool event_queue_empty(void);
-
-/**
- * Clear all events from queue
- */
-void event_queue_clear(void);
 
 /**
  * Whether Ctrl+C is in the queue. If so, it and the events before it are thrown
@@ -199,51 +163,18 @@ void event_queue_clear(void);
 bool event_take_ctrl_c(void);
 
 /**
- * Poll input devices and generate events
- * Should be called from timer interrupt or main loop
+ * Turn what was typed on the serial terminal into key events.
  */
 void event_poll(void);
 
-/**
- * Get current mouse position
- */
-void event_get_mouse_pos(int32_t *x, int32_t *y);
-
-/**
- * Set mouse position (for mouse driver)
- */
-void event_set_mouse_pos(int32_t x, int32_t y);
-
-/**
- * Get current modifier key state
- */
-uint8_t event_get_modifiers(void);
-
-/**
- * Convert keycode to ASCII character
- */
-char keycode_to_ascii(keycode_t keycode, uint8_t modifiers);
-
-/**
- * Generate key event (used by input drivers)
+/*
+ * For the drivers of the keyboard and the mouse. A tablet sends x and y one
+ * after the other.
  */
 void event_generate_key(keycode_t keycode, bool pressed);
-
-/**
- * Generate mouse move event (used by input drivers)
- */
 void event_generate_mouse_move(int32_t dx, int32_t dy);
-
-/**
- * Set absolute mouse position (used by tablet devices)
- * @param x X coordinate (-1 to keep current)
- * @param y Y coordinate (-1 to keep current)
- */
-void event_set_mouse_position(int32_t x, int32_t y);
-
-/**
- * Generate mouse button event (used by input drivers)
- */
+void event_generate_mouse_x(int32_t x);
+void event_generate_mouse_y(int32_t y);
 void event_generate_mouse_button(uint8_t button, bool pressed);
 
 #endif /* AEOS_EVENT_H */
