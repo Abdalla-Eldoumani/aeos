@@ -1,31 +1,22 @@
 /* ============================================================================
  * AEOS - Abdalla's Educational Operating System
  * File: tests/user/hello.S
- * Description: Minimal static AArch64 EL0 test payload for the ELF loader.
- *
- * Built and embedded by the Makefile, parsed and run by the ELF loader.
- * Uses the AEOS EL0 syscall ABI: x8 = syscall number, x0-x5 = args, svc #0
- * traps into el0_aarch64_sync -> syscall_handler. SYS_WRITE=1 writes fd 1
- * (STDOUT) to the UART, so write(1, msg, len) puts msg on serial - the
- * loader's observable. SYS_EXIT=0 ends the one-shot.
- *
- * Position-independent within its single PT_LOAD segment (adr is PC-relative);
- * linked at VA 0x80000000 by user.ld with exactly one in-window LOAD.
+ * Description: User program: prints a line and ends
  * ============================================================================ */
 
     .section .text
     .globl _start
 _start:
-    mov   x0, #1            // fd = STDOUT_FILENO
-    adr   x1, msg          // PC-relative; position-independent within the segment
-    mov   x2, #14          // length: matches the .ascii byte count below
-    mov   x8, #1           // SYS_WRITE
+    mov   x8, #1            // write(1, msg, length)
+    mov   x0, #1
+    adr   x1, msg
+    mov   x2, #(end - msg)
     svc   #0
-    mov   x0, #0
-    mov   x8, #0           // SYS_EXIT
-    svc   #0
-1:  b 1b                  // guard against fallthrough
 
-    .section .rodata
+    mov   x8, #0            // exit(0)
+    mov   x0, #0
+    svc   #0
+
 msg:
-    .ascii "hello, EL0!\n\0\0"
+    .ascii "hello, EL0!\n"
+end:
