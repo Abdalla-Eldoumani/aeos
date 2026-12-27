@@ -30,6 +30,17 @@ For a compiler with another name, set the start of it: `make CROSS_COMPILE=aarch
 
 ## Run it
 
+You don't need the compiler to try it. Install QEMU, download [kernel.elf](https://github.com/Abdalla-Eldoumani/aeos/releases/latest/download/kernel.elf) from the latest release, and this opens the desktop:
+
+```bash
+qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
+  -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device \
+  -netdev user,id=net0 -device virtio-net-device,netdev=net0 \
+  -serial stdio -rtc base=localtime -kernel kernel.elf
+```
+
+From a clone it's shorter, and it builds the kernel first:
+
 ```bash
 make run-gui    # the desktop, in a window
 make run        # only the shell, in this terminal
@@ -46,16 +57,7 @@ Things to try in the shell or in the Terminal window:
 - `edit poem` opens a small vim.
 - `panic` crashes the kernel, so you can see it name the function and the line.
 
-`make` puts the kernel in `build/release/kernel.elf`. That one file is all QEMU needs:
-
-```bash
-qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256M -smp 4 \
-  -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device \
-  -netdev user,id=net0 -device virtio-net-device,netdev=net0 \
-  -serial stdio -rtc base=localtime -kernel kernel.elf
-```
-
-`make run` and `make run-gui` also turn on semihosting, with `-semihosting-config enable=on,target=native`. `save` needs it to keep your files in `aeos_fs.img` for the next boot. It lets the kernel read and write any file you can, so leave it off for a kernel you didn't build yourself.
+`make` puts the kernel in `build/release/kernel.elf`. `make run` and `make run-gui` also turn on semihosting, with `-semihosting-config enable=on,target=native`. `save` needs it to keep your files in `aeos_fs.img` for the next boot. It lets the kernel read and write any file you can, so leave it off for a kernel you didn't build yourself.
 
 ## How it works
 
