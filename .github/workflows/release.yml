@@ -1,0 +1,51 @@
+name: Release
+
+# A pushed version tag gets its kernel attached to its release. Started by hand from a branch, this
+# does everything except attach it.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: The tag has to match the Makefile
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^VERSION = //p' Makefile)"
+
+      - name: Install AArch64 toolchain and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            qemu-system-arm m4 make
+
+      - name: Build the kernel
+        run: make
+
+      - name: Run the tests inside it
+        run: make test
+
+      - name: Boot it and try it from the outside
+        run: make check
+
+      - name: Attach it to the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd build/release
+          sha256sum kernel.elf > SHA256SUMS.txt
+          gh release view "$GITHUB_REF_NAME" ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "AEOS $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" kernel.elf SHA256SUMS.txt --clobber
