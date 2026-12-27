@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.0.0, December 2026
+
+The first release you can download. `kernel.elf` boots in QEMU without building anything.
 
 - Threads take turns on the timer's tick. The shell or the desktop, the network and every user program is a thread. `spin` starts one that never lets go of the CPU, so you can watch it happen in `ps`.
 - The kernel answers pings all the time. It used to answer only while it was sending one.
