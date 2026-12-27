@@ -25,7 +25,7 @@ endif
 BUILD_DIR   = build/$(CONFIG)
 INCLUDE_DIR = include
 
-VERSION = 1.0
+VERSION = 1.0.0
 
 # Compiler flags
 CFLAGS  = -Wall -Wextra -Werror -nostdlib -ffreestanding -fno-builtin
